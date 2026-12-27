@@ -1,0 +1,9 @@
+Package {
+    name: "benchmicro"
+    version: "0.1.0"
+    entry: "benchmicro.main"
+    deps: [
+        Dep { name: "bloodjs", source: .Git { url: "https://github.com/bona-sh/bloodjs.git", tag: "v0.5.1" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+    ]
+    grants: []
+}

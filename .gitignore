@@ -1,3 +1,6 @@
 velqu-blood
 target/
 .blood/
+bench/rust-host/target/
+bench/rust-host/Cargo.lock
+__pycache__/
