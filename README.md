@@ -33,11 +33,18 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   request and core builtins restored, so one request cannot pollute the
   next; handler error / budget exhaustion quarantines (recreates) the host,
   and the host recycles every 1,000 requests.
-- Pool ownership: the host lives in the raw `http.Handler` struct the
+- Pool ownership: each host lives in the raw `http.Handler` struct its
   pkg/http reactor drives serially. It cannot live in `http.App` layer
   state — `SandboxHost`/`Vm` is not `Portable`, so no `Mutex`/`Shared`, and
   layer captures are immutable. A channel-fed actor worker also works but
   measured slower (thread-wake latency eats the pooling win).
+- **Multi-shard pooling**: `http.listen_shards` (SO_REUSEPORT listener per
+  shard) + `http.serve_sharded_until`, whose `make_handler` factory creates
+  one handler + pooled `SandboxHost` per shard thread; the kernel
+  load-balances new connections, no channel wake in the request path, no
+  host shared between threads. Shard count via `VELQU_SHARDS` (decimal,
+  clamped 1..8, default 2; `VELQU_SHARDS=1` = original single-host).
+  Reset/quarantine/recycle are per shard.
 
 Files: `contract.js` (source of truth), `handlers.js` (impls only, no
 validation), `tools/codegen.py`, `generated/*` (committed, header-marked),
@@ -59,7 +66,7 @@ build for smoke, then default codegen is restored.
 | Contract → OpenAPI | generated `generated/openapi.json` 3.1 | yes |
 | QPack binary codec | generated `generated/qpack.js` + host content-type switch | yes, parity-oracle proven vs JSON (below); spike format, not Velqu QPack wire-compatible |
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
-| Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
+| Single binary | Blood native binary | yes, 3.34 MB arm64 multi-shard (host+JS engine) |
 
 ## Smoke evidence (Oracle arm64 container, 2026-12-27)
 
@@ -150,9 +157,38 @@ not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
 
 ## Gaps / next slices
 
-1. Multi-worker pooling (one host per reactor shard) once pkg/http
-   sharding is wired; today one host serializes handler execution.
-2. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
-3. QPack hardening: f64 wire type instead of decimal strings, nested
+1. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
+2. QPack hardening: f64 wire type instead of decimal strings, nested
    objects/arrays in contract, Velqu Rust QPack wire compatibility.
-4. TLS only behind a terminator until Blood TLS is audited.
+3. TLS only behind a terminator until Blood TLS is audited.
+
+## Multi-shard evidence (Oracle arm64 container velqu-bench, 2026-12-27)
+
+Design from pkg/http 0.0.24 signatures: `listen_shards` +
+`serve_sharded_until(listeners, stop, idle_poll_ms, make_handler,
+close_handler)` — factory-per-shard, so each shard thread owns its handler
+and pooled SandboxHost; nothing non-Portable crosses threads.
+`VELQU_SHARDS` env, clamped 1..8, default 2. Threads observed: shards
+1/2/4 -> 1/3/5 OS threads; under spin load CPU utime splits across shard
+threads (ms2: 105+84 ticks on two threads; ms4: 54/51/42/55 on four).
+
+Smoke at shards=2: `--test-hooks` smoke.sh 19/19; cross-shard isolation —
+after `__leak__`, 20 fresh-connection `__check__` all `leaked:false`; after
+`__throw__`+`__spin__` quarantine, 20 fresh-connection echo all 200.
+Treaty + QPack parity + OpenAPI parity green at shards=2, default restored
+(no hooks in generated handler/main.blood). Binary 3,344,576 B.
+
+Bench (sequential, 2 passes, shared 2-core box, same-box Python loadgen,
+errors=0, byte-identical bodies; loadavg at pass starts 0.46-3.21):
+echo valid c1 p50 ~0.21 ms and c10 ~3.8k rps / c50 ~3.5-4.1k rps for
+old-single, shards 1, 2 and 4 alike — no throughput win, because the
+ceiling is the loadgen/box (health c10/c50 caps at the same ~4.5k rps;
+handler cost ~7us is noise next to HTTP+loadgen). Shard parallelism is
+real where the handler is CPU-bound: 8 concurrent `__spin__` (step-budget)
+requests wall 86/86/87 ms at shards=1, 82/75/72 ms at shards=2,
+67/67/67 ms at shards=4 (2 cores shared with 8 curl clients, reuseport
+hash imbalance; not 2x/4x). Costs: RSS idle 4.6 MB single -> 5.4 MB
+shards=2 -> 6.1-6.8 MB shards=4; RSS after load 7.0 -> 8.9-9.3 -> 14.4-14.9
+MB; cold start ~3.0 ms single -> ~3.5-4.2 ms shards=2. Verdict: keep
+default 2 for CPU-bound handler headroom and isolation; do not claim an
+echo throughput win on this box/loadgen.
