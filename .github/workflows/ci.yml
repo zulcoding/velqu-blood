@@ -6,7 +6,7 @@ name: ci
 
 on:
   push:
-    branches: [main, "feat/**", "ci/**", "bench/**"]
+    branches: [main, "feat/**", "ci/**", "bench/**", "fix/**"]
   pull_request:
 
 permissions:
@@ -49,12 +49,25 @@ jobs:
         run: |
           ./velqu > /tmp/velqu.log 2>&1 &
           echo $! > /tmp/velqu.pid
+          trap 'kill "$(cat /tmp/velqu.pid)" 2>/dev/null || true' EXIT
           sleep 1
           node tools/treaty_smoke.mjs
           node tools/check_qpack_parity.mjs
-          kill "$(cat /tmp/velqu.pid)"
       - name: Hot-reload smoke (shards=2)
         run: bash smoke_reload.sh
+      - name: Swap-failure regression (Gemini R1 P2)
+        # Force each shard's first 5 swap attempts per version to fail.
+        # The shard must keep serving the old pool, back off, and still
+        # converge with no further file edit; the pre-fix code advanced
+        # h.version after 3 failures and stranded shards on old code,
+        # which fails this smoke. Injection is CI-only, restored after.
+        run: |
+          sed -i 's/if ok && probe_pool(mut pool) {/if ok \&\& h.swap_retries >= 5u64 \&\& probe_pool(mut pool) {/' main.blood
+          grep -q 'h.swap_retries >= 5u64' main.blood
+          /tmp/blood/blood build --release --opt 3 -o velqu
+          bash smoke_reload.sh
+          git checkout -- main.blood
+          /tmp/blood/blood build --release --opt 3 -o velqu
       - name: Test-hooks smoke (leak/throw/spin quarantine)
         run: |
           python3 tools/codegen.py --test-hooks
@@ -68,7 +81,8 @@ jobs:
             test -s "$f" || { echo "missing/empty: $f"; exit 1; }
           done
           grep -q "0.0.24" README.md
-          grep -q 'tag: "v0.5.1"' package.blood
+          grep -q 'rev: "ea1c5589c39ca56785f7afa4aa7827c7ed6d210b"' package.blood
+          grep -q 'commit: "ea1c5589c39ca56785f7afa4aa7827c7ed6d210b"' package.lock
           grep -qi "spike" AGENTS.md
       - name: Secret scan (no real credentials in repo)
         run: |

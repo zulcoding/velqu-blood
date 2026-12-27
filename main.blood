@@ -520,6 +520,8 @@ struct VelquHandler {
     reload: bool
     version: u64
     swap_retries: u64
+    failed_version: u64
+    swap_backoff: u64
 }
 
 // Candidate must answer the contract routes before it may serve traffic.
@@ -539,7 +541,7 @@ fn make_shard_handler(shard: u64, move source: std.sync.Shared<std.sync.Mutex<So
             (st.version, st.src.clone())
         })
     let pool: Pool = if version > 0u64 { make_pool_src(src) } else { make_pool() }
-    VelquHandler { pool, shard, source, reload, version, swap_retries: 0u64 }
+    VelquHandler { pool, shard, source, reload, version, swap_retries: 0u64, failed_version: 0u64, swap_backoff: 0u64 }
 }
 
 fn close_shard_handler(move h: VelquHandler) {
@@ -584,24 +586,39 @@ fn maybe_reload(mut h: VelquHandler) {
         st.version
     })
     if version == h.version { return }
+    if version != h.failed_version {
+        // A newer published version supersedes any failed one: retry now.
+        h.failed_version = 0u64
+        h.swap_retries = 0u64
+        h.swap_backoff = 0u64
+    } else if h.swap_backoff > 0u64 {
+        // Backing off after a failed swap of this version; keep serving
+        // the old pool (h.version untouched) until the backoff drains.
+        h.swap_backoff -= 1u64
+        return
+    }
     let src: str = std.sync.Shared.with_mutex<SourceState, str>(h.source, |mut st: SourceState| -> str {
         st.src.clone()
     })
     // Watcher already probed this exact source; rebuild+probe again so a
     // shard never swaps to an unproven pool. On failure keep serving the
-    // old version and retry on later requests (bounded per version) —
-    // a single transient failure must not strand a shard on old code.
+    // old version and retry on later requests with quadratic backoff
+    // (capped at 64 skipped requests) — h.version advances ONLY on a
+    // successful swap, so a transient failure can never strand a shard
+    // on old code while claiming to be caught up (Gemini R1 P2). The
+    // shard converges once the failure cause clears, no file edit needed.
     let (pool, ok) = try_make_pool(src)
     if ok && probe_pool(mut pool) {
         h.pool = pool
         h.version = version
         h.swap_retries = 0u64
+        h.failed_version = 0u64
+        h.swap_backoff = 0u64
     } else {
         h.swap_retries += 1u64
-        if h.swap_retries >= 3u64 {
-            h.version = version
-            h.swap_retries = 0u64
-        }
+        h.failed_version = version
+        let backoff: u64 = h.swap_retries * h.swap_retries
+        h.swap_backoff = if backoff > 64u64 { 64u64 } else { backoff }
     }
 }
 
