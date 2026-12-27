@@ -326,15 +326,17 @@ const CALL_JS: str = "__velquCall(globalThis.__route, globalThis.__body, globalT
 // idea as Velqu's pooled QuickJS quarantine). Errors recycle immediately.
 const RECYCLE_AFTER: u64 = 1000u64
 
-fn make_host() -> bloodjs.SandboxHost {
+// Build a host from handler source; ok=false when eval (syntax or
+// load-time runtime) fails, so hot reload can reject the candidate and
+// keep the previous version serving.
+fn make_host_src(src: str) -> (bloodjs.SandboxHost, bool) {
     let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
     opts.step_budget = 1_000_000u64
     opts.memory_limit = 16u64 * 1024u64 * 1024u64
     let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
     // Evaluate the handler once; requests reuse the persisted closure.
-    // Init failure leaves a host whose first call fails and is quarantined.
-    let _init = try { host.eval_sync("handler.js", HANDLER_JS)? } catch { _ => 0u64 }
-    host
+    let ok: bool = try { host.eval_sync("handler.js", src)?; true } catch { _ => false }
+    (host, ok)
 }
 
 struct Pool {
@@ -343,10 +345,13 @@ struct Pool {
     // Global name ids present right after handler install; anything added
     // later is pruned after each request.
     baseline: Vec<u32>
+    // Handler source this pool runs; recycle/quarantine rebuild from it,
+    // so a hot-reloaded version survives host replacement.
+    src: str
 }
 
-fn make_pool() -> Pool {
-    let host: bloodjs.SandboxHost = make_host()
+fn try_make_pool(src: str) -> (Pool, bool) {
+    let (host, ok) = make_host_src(src)
     // __body is set per request; seed it so it is part of the baseline.
     let _seed = try {
         let v: u64 = host.make_str("{}")?
@@ -356,7 +361,17 @@ fn make_pool() -> Pool {
         let m: u64 = host.make_str("json")?
         host.set_global("__mode", m)?
     } catch { _ => () }
-    Pool { host, served: 0u64, baseline: host.vm.globals.keys() }
+    (Pool { host, served: 0u64, baseline: host.vm.globals.keys(), src: src.clone() }, ok)
+}
+
+fn make_pool() -> Pool {
+    let (pool, _ok) = try_make_pool(HANDLER_JS)
+    pool
+}
+
+fn make_pool_src(src: str) -> Pool {
+    let (pool, _ok) = try_make_pool(src)
+    pool
 }
 
 // Delete globals a request added. BloodJS exposes no JS-side enumeration of
@@ -429,7 +444,7 @@ fn hex_decode(hex: str) -> Vec<u8> {
 fn run_handler(mut p: Pool, route: str, body: str, mode: str) -> Reply {
     p.served += 1u64
     if p.served > RECYCLE_AFTER {
-        p = make_pool()
+        p = make_pool_src(p.src)
     }
     let out = try {
         let v: u64 = p.host.make_str(body)?
@@ -444,7 +459,7 @@ fn run_handler(mut p: Pool, route: str, body: str, mode: str) -> Reply {
         _ => {
             // Quarantine: a handler error / step-budget / memory failure
             // poisons the host; replace it so the next request is clean.
-            p = make_pool()
+            p = make_pool_src(p.src)
             return reply_json(500u16, "{\"error\":\"handler failed\"}")
         }
     }
@@ -474,16 +489,209 @@ fn run_handler(mut p: Pool, route: str, body: str, mode: str) -> Reply {
 // the kernel load-balances new connections across shards, with no channel
 // wake in the request path. Routing is the host's job in Velqu anyway; here
 // it is a method+path match.
+// Hot reload (opt-in, default off): when the operator sets
+// VELQU_HANDLER_FILE to a local path, a watcher task polls that file
+// (mtime+len+inode stamp, 50ms), builds a candidate pool from new source,
+// probes it (health/echo/sum must answer 200), and only then publishes it
+// to a Shared<Mutex<SourceState>> with a bumped version. Each shard checks
+// the version at request start and swaps its pool between requests on its
+// serial reactor, so an in-flight request finishes on the version it
+// started with, and a broken handler (syntax, load-time throw, failed
+// probe) is never published — the previous version keeps serving.
+// Why a watcher + shared state instead of polling in handle()? The
+// http.Handler trait is strictly pure (impl methods cannot declare needs),
+// std.sys.Env is not Shareable into a shard factory, and BloodJS
+// hot_reload_module exists only on GameHost (module exports), not
+// SandboxHost. Host replacement also guarantees no global state leaks
+// across versions. The path comes only from the operator's environment,
+// never from a request; there is no reload endpoint. Unset env = embedded
+// handler, exactly the pre-reload behaviour (shards skip the version check).
+const RELOAD_MAX_BYTES: u64 = 1_048_576u64
+
+struct SourceState {
+    version: u64
+    src: str
+}
+
 struct VelquHandler {
     pool: Pool
     shard: u64
+    source: std.sync.Shared<std.sync.Mutex<SourceState>>
+    reload: bool
+    version: u64
+    swap_retries: u64
 }
 
-fn make_shard_handler(shard: u64) -> VelquHandler {
-    VelquHandler { pool: make_pool(), shard }
+// Candidate must answer the contract routes before it may serve traffic.
+fn probe_pool(mut p: Pool) -> bool {
+    let health: Reply = run_handler(mut p, "health", "{}", "json")
+    if health.status != 200u16 { return false }
+    if !std.text.from_utf8_lossy(health.body.view_of()).starts_with("{\"status\":\"ok\"") { return false }
+    let echo: Reply = run_handler(mut p, "echo", "{\"name\":\"probe\",\"count\":1}", "json")
+    if echo.status != 200u16 { return false }
+    let sum: Reply = run_handler(mut p, "sum", "{\"a\":1,\"b\":2}", "json")
+    sum.status == 200u16
 }
 
-fn close_shard_handler(move _h: VelquHandler) {}
+fn make_shard_handler(shard: u64, move source: std.sync.Shared<std.sync.Mutex<SourceState>>, reload: bool) -> VelquHandler {
+    let (version, src): (u64, str) =
+        std.sync.Shared.with_mutex<SourceState, (u64, str)>(source, |mut st: SourceState| -> (u64, str) {
+            (st.version, st.src.clone())
+        })
+    let pool: Pool = if version > 0u64 { make_pool_src(src) } else { make_pool() }
+    VelquHandler { pool, shard, source, reload, version, swap_retries: 0u64 }
+}
+
+fn close_shard_handler(move h: VelquHandler) {
+    std.sync.Shared.release_mutex<SourceState>(move h.source)
+}
+
+// One reactor per shard on its own SO_REUSEPORT listener. Handlers are
+// constructed here (not via serve_sharded_until's from-{} factory) so
+// every shard receives a clone of the same Shared source state — service
+// evidence behind a from-{} factory is rebuilt per shard thread, which
+// stranded shards on stale handler versions.
+fn serve_shard(shard: u64, move source: std.sync.Shared<std.sync.Mutex<SourceState>>, reload: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, } fails { std.sys.IoError } {
+    let handler: VelquHandler = make_shard_handler(shard, move source, reload)
+    defer close_shard_handler(move handler)
+    let listener: std.os.Fd = http.listen_reuseport_on(http.ANY_ADDR, 18089u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    http.serve_handler(listener, mut handler, http.Config {}, 1024u64)?
+}
+
+fn serve_shards(shard: u64, count: u64, move source: std.sync.Shared<std.sync.Mutex<SourceState>>, reload: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, } fails { std.sys.IoError } {
+    if shard + 1u64 >= count {
+        serve_shard(shard, move source, reload)?
+        return
+    }
+    let shard_source: std.sync.Shared<std.sync.Mutex<SourceState>> = source.share()
+    defer std.sync.Shared.release_mutex<SourceState>(move shard_source)
+    scope {
+        let task: std.tasks.Task<(), std.sys.IoError> = fork {
+            serve_shard(shard, shard_source.share(), reload)?
+        }
+        defer std.tasks.Task.join(move task)
+        serve_shards(shard + 1u64, count, move source, reload)?
+    }
+}
+
+// Pure version check + swap, called between requests on the shard reactor.
+fn maybe_reload(mut h: VelquHandler) {
+    if !h.reload { return }
+    let version: u64 = std.sync.Shared.with_mutex<SourceState, u64>(h.source, |mut st: SourceState| -> u64 {
+        st.version
+    })
+    if version == h.version { return }
+    let src: str = std.sync.Shared.with_mutex<SourceState, str>(h.source, |mut st: SourceState| -> str {
+        st.src.clone()
+    })
+    // Watcher already probed this exact source; rebuild+probe again so a
+    // shard never swaps to an unproven pool. On failure keep serving the
+    // old version and retry on later requests (bounded per version) —
+    // a single transient failure must not strand a shard on old code.
+    let (pool, ok) = try_make_pool(src)
+    if ok && probe_pool(mut pool) {
+        h.pool = pool
+        h.version = version
+        h.swap_retries = 0u64
+    } else {
+        h.swap_retries += 1u64
+        if h.swap_retries >= 3u64 {
+            h.version = version
+            h.swap_retries = 0u64
+        }
+    }
+}
+
+fn stat_stamp(path: str) -> (bool, i64, u64, u64) needs { std.sys.Fs } {
+    let ok: bool = false
+    let mtime: i64 = 0i64
+    let len: u64 = 0u64
+    let inode: u64 = 0u64
+    let _try_stat = try {
+        let st = std.sys.Fs.stat(path)?
+        mtime = st.modified.ns
+        len = st.len
+        inode = st.inode
+        ok = true
+    } catch { _ => () }
+    (ok, mtime, len, inode)
+}
+
+fn read_src(path: str) -> (str, bool) needs { std.sys.Fs } {
+    let src: str = ""
+    let ok: bool = false
+    let _try_read = try {
+        src = std.sys.Fs.read_text(path)?
+        ok = true
+    } catch { _ => () }
+    (src, ok)
+}
+
+// Watcher task: poll the operator-configured file, validate candidates,
+// publish accepted versions. A rejected stamp is retried only when the
+// file changes again; a missing file keeps the current version serving.
+fn watch_handler(path: str, move source: std.sync.Shared<std.sync.Mutex<SourceState>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let loaded_mtime: i64 = 0i64
+    let loaded_len: u64 = 0u64
+    let loaded_inode: u64 = 0u64
+    let failed_mtime: i64 = 0i64
+    let failed_len: u64 = 0u64
+    let failed_inode: u64 = 0u64
+    let current_src: str = HANDLER_JS
+    loop {
+        let (stat_ok, mtime, len, inode) = stat_stamp(path)
+        let changed: bool = stat_ok &&
+            !(mtime == loaded_mtime && len == loaded_len && inode == loaded_inode) &&
+            !(mtime == failed_mtime && len == failed_len && inode == failed_inode)
+        if changed {
+            if len > RELOAD_MAX_BYTES {
+                failed_mtime = mtime
+                failed_len = len
+                failed_inode = inode
+                std.sys.Stdio.eprintln("velqu-blood reload rejected (oversize), previous version serving")
+            } else {
+                let t0: u64 = std.perf.now_ns()
+                let (src, read_ok) = read_src(path)
+                if !read_ok {
+                    failed_mtime = mtime
+                    failed_len = len
+                    failed_inode = inode
+                    std.sys.Stdio.eprintln("velqu-blood reload rejected (read), previous version serving")
+                } else if src == current_src {
+                    loaded_mtime = mtime
+                    loaded_len = len
+                    loaded_inode = inode
+                } else {
+                    let (pool, eval_ok) = try_make_pool(src.clone())
+                    if !eval_ok || !probe_pool(mut pool) {
+                        failed_mtime = mtime
+                        failed_len = len
+                        failed_inode = inode
+                        std.sys.Stdio.eprintln("velqu-blood reload rejected (eval/probe), previous version serving")
+                    } else {
+                        let version: u64 = std.sync.Shared.with_mutex<SourceState, u64>(source, |mut st: SourceState| -> u64 {
+                            st.src = src.clone()
+                            st.version += 1u64
+                            st.version
+                        })
+                        current_src = src
+                        loaded_mtime = mtime
+                        loaded_len = len
+                        loaded_inode = inode
+                        let dur_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                        std.sys.Stdio.eprintln("velqu-blood reload ok version=$version bytes=$len dur_us=$dur_us")
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        if false { break }
+    }
+    std.sync.Shared.release_mutex<SourceState>(move source)
+}
 
 // Shard count from VELQU_SHARDS (decimal), clamped to 1..8; unset/invalid
 // falls back to the default. Default 2 matches the 2-core bench host;
@@ -519,6 +727,9 @@ impl http.Handler for VelquHandler {
     fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
 
     fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        // Hot-reload swap point: between requests on this shard's serial
+        // reactor, never mid-request.
+        maybe_reload(mut h)
         let path: str = span_str(rx, std.bytes.Span { off: req.head.target.off, len: req.head.path_len })
         // Routing table is GENERATED from contract.js (see GENERATED
         // ROUTING below); the host only maps method+path to a route name.
@@ -561,13 +772,26 @@ fn known_path(path: str) -> bool {
 }
 // END GENERATED ROUTING
 
-pub fn main() fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let shards: u64 = shard_count()
-        std.sys.Stdio.eprintln("velqu-blood on 18089 shards=$shards")
-        let listeners: http.ListenerShards = http.listen_shards(http.ANY_ADDR, 18089u16, shards)?
-        defer listeners.close()
-        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-        http.serve_sharded_until(listeners.borrowed().view_of(), stop, 1000u64, make_shard_handler, close_shard_handler)?
+        let reload_path: str = try { std.os.env("VELQU_HANDLER_FILE")? } catch { _ => "" }
+        let source: std.sync.Shared<std.sync.Mutex<SourceState>> =
+            std.sync.Shared.new_mutex<SourceState>(SourceState { version: 0u64, src: "" })
+        if reload_path == "" {
+            std.sys.Stdio.eprintln("velqu-blood on 18089 shards=$shards reload=off")
+            serve_shards(0u64, shards, move source, false)?
+        } else {
+            std.sys.Stdio.eprintln("velqu-blood on 18089 shards=$shards reload=file:$reload_path")
+            let watcher_source: std.sync.Shared<std.sync.Mutex<SourceState>> = source.share()
+            defer std.sync.Shared.release_mutex<SourceState>(move watcher_source)
+            scope {
+                let watcher: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    watch_handler(reload_path, watcher_source.share())
+                }
+                defer std.tasks.Task.join(move watcher)
+                serve_shards(0u64, shards, move source, true)?
+            }
+        }
     }
 }

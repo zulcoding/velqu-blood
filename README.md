@@ -45,6 +45,28 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   host shared between threads. Shard count via `VELQU_SHARDS` (decimal,
   clamped 1..8, default 2; `VELQU_SHARDS=1` = original single-host).
   Reset/quarantine/recycle are per shard.
+- **Hot reload (opt-in, default off)**: set `VELQU_HANDLER_FILE` to a
+  local handler.js path and a watcher task polls it every 50 ms
+  (mtime+len+inode stamp). A changed file is built into a candidate pool
+  and probed (health/echo/sum must answer 200) before it is published to
+  a `Shared<Mutex<SourceState>>` with a bumped version; each shard swaps
+  its pool between requests on its serial reactor, so in-flight requests
+  finish on the version they started with. Broken syntax, load-time
+  throw, failed probe, unreadable or >1 MiB file: rejected, previous
+  version keeps serving, rejection logged; the same stamp is not retried
+  until the file changes again. Unset env = embedded handler, exactly the
+  pre-reload behaviour. Security: the path comes only from the operator's
+  environment — never from a request body or remote source, and there is
+  no reload endpoint. BloodJS `hot_reload_module` exists only on
+  GameHost (module exports), not SandboxHost, so reload is host
+  replacement, which also guarantees no global state leaks across
+  versions. Watcher+shared-state exists because the `http.Handler` trait
+  is strictly pure (impl methods cannot declare `needs`) and
+  `std.sys.Env` is not Shareable into a shard factory. Shards now run as
+  forked reactors on `http.listen_reuseport_on` + `http.serve_handler`
+  with handlers constructed in-process, because service evidence behind
+  `serve_sharded_until`'s `from {}` factory is rebuilt per shard thread
+  and cannot carry the shared source state.
 
 Files: `contract.js` (source of truth), `handlers.js` (impls only, no
 validation), `tools/codegen.py`, `generated/*` (committed, header-marked),
@@ -157,10 +179,12 @@ not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
 
 ## Gaps / next slices
 
-1. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
-2. QPack hardening: f64 wire type instead of decimal strings, nested
+1. QPack hardening: f64 wire type instead of decimal strings, nested
    objects/arrays in contract, Velqu Rust QPack wire compatibility.
-3. TLS only behind a terminator until Blood TLS is audited.
+2. TLS only behind a terminator until Blood TLS is audited.
+3. Hot reload covers the whole generated handler.js; contract changes
+   still need codegen (routing table is compiled into main.blood), and
+   there is no authenticated admin trigger — file polling only.
 
 ## Multi-shard evidence (Oracle arm64 container velqu-bench, 2026-12-27)
 
@@ -192,3 +216,25 @@ shards=2 -> 6.1-6.8 MB shards=4; RSS after load 7.0 -> 8.9-9.3 -> 14.4-14.9
 MB; cold start ~3.0 ms single -> ~3.5-4.2 ms shards=2. Verdict: keep
 default 2 for CPU-bound handler headroom and isolation; do not claim an
 echo throughput win on this box/loadgen.
+
+## Hot-reload evidence (Oracle arm64 container velqu-bench, 2026-12-27)
+
+`smoke_reload.sh` at `VELQU_SHARDS=2` with `VELQU_HANDLER_FILE` pointing
+at a copy of `generated/handler.js`: v1 served doubled=20; file replaced
+with tripled + `service: "velqu-blood-v2"` marker -> 20/20 fresh
+connections doubled=30 (both shards converged), health marker v2;
+broken-syntax file, load-time-throw file and probe-failing file (health
+status "bad") each rejected with v2 still serving 20/20; rollback to v1
+file -> 20/20 doubled=20. Server log: `reload ok version=1..3
+dur_us=4449/1390/1309` (validate+probe+publish ~1.3 ms warm), three
+`reload rejected (eval/probe), previous version serving`. Regression on
+the same build: `--test-hooks` smoke.sh 19/19 at shards=2, default
+restored (no `__leak__`), Treaty + QPack parity (corpus + decoder fuzz
+2000 bad=0 + live fuzz 50) + OpenAPI parity green, binary 3,279,040 B.
+Per-request overhead of reload mode (version check = one mutex read;
+c1 keep-alive echo n=2000, 2 passes each, shared box): reload off p50
+0.216/0.213 ms, reload on p50 0.221/0.216 ms — no measurable difference
+within box noise. Note: a stale velqu process left listening on the
+SO_REUSEPORT group during development initially masked convergence
+(half the connections landed on the old process); with it killed,
+20/20 convergence is consistent across repeated runs.
