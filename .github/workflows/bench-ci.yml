@@ -1,0 +1,118 @@
+name: bench-ci
+
+# CI for the bench/ fixture (PR #1, bench/handler-vs-rust), which diverged
+# from main before the stack workflow (.github/workflows/ci.yml, PR #7)
+# existed. ci.yml assumes the stack tree (tools/codegen.py, generated/,
+# handlers.js, smoke_reload.sh) that this branch does not have, so it cannot
+# be copied here. This workflow is deliberately a separate file: it is
+# disjoint from ci.yml, so merging PR #1 before or after the #2-#8 stack
+# creates no add/add conflict, and its path filter keeps it out of stack PRs
+# that do not touch bench/.
+#
+# It really compiles and smokes both bench sides on this exact tree:
+# Blood host build + /health + /echo valid/invalid + loadgen errors==0,
+# sandbox-micro build + run, Rust QuickJS-NG fixture build + smoke.
+
+on:
+  push:
+    branches: [main, "bench/**"]
+    paths: ["bench/**", ".github/workflows/bench-ci.yml"]
+  pull_request:
+    paths: ["bench/**", ".github/workflows/bench-ci.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bench scripts compile + loadgen smoke
+        run: |
+          python3 -m py_compile bench/run_bench.py bench/loadgen.py
+          python3 -m http.server 18091 --bind 127.0.0.1 > /tmp/http.log 2>&1 &
+          echo $! > /tmp/http.pid
+          trap 'kill "$(cat /tmp/http.pid)" 2>/dev/null || true' EXIT
+          sleep 1
+          python3 bench/loadgen.py 127.0.0.1:18091 GET /README.md - 20 2 200 velqu-blood \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["errors"]==0, r; print(r)'
+      - name: Download pinned Blood 0.0.24
+        run: |
+          curl -fsSL -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood && tar xzf blood.tar.gz -C /tmp/blood
+          /tmp/blood/blood --version
+      - name: Blood host build + live smoke (health/echo/loadgen)
+        run: |
+          /tmp/blood/blood pkg lock
+          /tmp/blood/blood check
+          /tmp/blood/blood build --release --opt 3 -o velqu
+          ls -l velqu
+          ./velqu > /tmp/velqu.log 2>&1 &
+          echo $! > /tmp/velqu.pid
+          trap 'kill "$(cat /tmp/velqu.pid)" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            curl -fsS http://127.0.0.1:18089/health && break || sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18089/health | grep -q '"status":"ok"'
+          curl -fsS -X POST http://127.0.0.1:18089/echo \
+            -H 'content-type: application/json' \
+            -d '{"name":"rizky","count":21}' | grep -q '"doubled":42'
+          code=$(curl -sS -o /tmp/echo-invalid.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:18089/echo \
+            -H 'content-type: application/json' \
+            -d '{"name":"rizky","count":"x"}')
+          test "$code" = "400"
+          grep -q '"error"' /tmp/echo-invalid.json
+          python3 bench/loadgen.py 127.0.0.1:18089 POST /echo \
+            '{"name":"rizky","count":21}' 500 10 200 doubled \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["errors"]==0, r; print(r)'
+      - name: Sandbox-micro build + run
+        run: |
+          cd bench/sandbox-micro
+          /tmp/blood/blood pkg lock
+          /tmp/blood/blood check
+          /tmp/blood/blood build --release --opt 3 -o /tmp/benchmicro
+          timeout 120 /tmp/benchmicro
+      - name: Rust QuickJS-NG fixture build + smoke
+        run: |
+          cargo build --release --manifest-path bench/rust-host/Cargo.toml
+          ls -l bench/rust-host/target/release/velqu-rust-fixture
+          PORT=18090 ./bench/rust-host/target/release/velqu-rust-fixture \
+            > /tmp/rust-fixture.log 2>&1 &
+          echo $! > /tmp/rust-fixture.pid
+          trap 'kill "$(cat /tmp/rust-fixture.pid)" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            curl -fsS http://127.0.0.1:18090/health && break || sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18090/health | grep -q '"status":"ok"'
+          curl -fsS -X POST http://127.0.0.1:18090/echo \
+            -H 'content-type: application/json' \
+            -d '{"name":"rizky","count":21}' | grep -q '"doubled":42'
+          python3 bench/loadgen.py 127.0.0.1:18090 POST /echo \
+            '{"name":"rizky","count":21}' 500 10 200 doubled \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["errors"]==0, r; print(r)'
+      - name: Required bench files + pins
+        run: |
+          for f in bench/run_bench.py bench/loadgen.py \
+                   bench/rust-host/Cargo.toml bench/rust-host/src/main.rs \
+                   bench/sandbox-micro/main.blood \
+                   bench/sandbox-micro/package.blood; do
+            test -s "$f" || { echo "missing/empty: $f"; exit 1; }
+          done
+          grep -q 'rquickjs = "=0.15.0"' bench/rust-host/Cargo.toml
+          grep -q 'tag: "v0.5.1"' bench/sandbox-micro/package.blood
+          grep -q "Bench vs Rust QuickJS-NG" README.md
+      - name: Secret scan (bench scope, no real credentials)
+        run: |
+          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
+              bench .github/workflows/bench-ci.yml; then
+            echo "possible secret found"; exit 1
+          fi
+          echo "secret scan clean"
