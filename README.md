@@ -14,29 +14,41 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
 - `GET /health` → `{"status":"ok","service":"velqu-blood"}`
 - `POST /echo` — JS handler validates contract (`name: string`, `count: number`,
   both required), returns `{name, count, doubled}`; invalid → `400 {"error":...}`
-- Handler sandboxed per request: BloodJS `SandboxHost`, step budget 1,000,000,
-  memory limit 16 MiB, no ambient fs/net/process for JS.
+- Handler sandboxed on a **pooled** BloodJS `SandboxHost`: handler evaluated
+  once, persisted `__velquCall` closure per request, step budget 1,000,000
+  (reset per host-started run) + memory limit 16 MiB per request, no ambient
+  fs/net/process for JS. Added globals are pruned host-side after each
+  request and core builtins restored, so one request cannot pollute the
+  next; handler error / budget exhaustion quarantines (recreates) the host,
+  and the host recycles every 1,000 requests.
+- Pool ownership: the host lives in the raw `http.Handler` struct the
+  pkg/http reactor drives serially. It cannot live in `http.App` layer
+  state — `SandboxHost`/`Vm` is not `Portable`, so no `Mutex`/`Shared`, and
+  layer captures are immutable. A channel-fed actor worker also works but
+  measured slower (thread-wake latency eats the pooling win).
 
-Files: `main.blood` (host + embedded handler), `handler.js` (same handler,
-readable copy), `contract.js` (contract source of truth, spike form).
+Files: `main.blood` (host + handler, single source — the old `handler.js`
+copy was removed to kill drift), `contract.js` (contract source of truth,
+spike form), `smoke.sh` (contract + leak/quarantine smoke).
 
 ## Architecture mapping Velqu Rust → Blood
 
 | Velqu (Rust) | velqu-blood | Carries? |
 |---|---|---|
-| Rust HTTP host | Blood `pkg/http` `http.App` | yes, routes match |
+| Rust HTTP host | Blood `pkg/http` raw `http.Handler` + own routing | yes, routes match; `http.App` layer state cannot hold a pooled SandboxHost (not Portable) |
 | QuickJS-NG TS handlers | BloodJS JS handlers (`eval_sync`) | yes for plain JS; TS needs transpile step, BloodJS ES2015–2020 with gaps (Test262 ~70.5%) |
 | Contract → validation | contract.js + hand-written JS validation | partial: validation yes, codegen no |
 | Contract → Treaty client | — | **gap**: no codegen yet |
 | Contract → OpenAPI | — | **gap** |
 | QPack binary codec | — | **gap** |
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
-| Single binary | Blood native binary | yes, 3.34 MB arm64 (host+JS engine) |
+| Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
 
 ## Smoke evidence (Oracle arm64 container, 2026-12-27)
 
 `blood check` ok; `blood build velqu.main --release --opt 3` ok,
-binary **3,344,576 bytes**.
+binary **3,213,504 bytes** pooled (fresh-sandbox spike was 3,344,576).
+`bash smoke.sh` all ok, including leak/reset and quarantine cases:
 
 ```
 GET  /health                          -> 200 {"status":"ok","service":"velqu-blood"}
@@ -44,18 +56,27 @@ POST /echo {"name":"rizky","count":21} -> 200 {"name":"rizky","count":21,"double
 POST /echo {"name":"rizky","count":"x"} -> 400 {"error":"count: required number"}
 POST /echo {}                          -> 400 {"error":"name: required string"}
 POST /echo nope                        -> 400 {"error":"invalid json"}
+POST /echo {"name":"__leak__",...}     -> 200 (pollutes globals, poisons JSON)
+POST /echo {"name":"__check__",...}    -> 200 {"leaked":false,...}
+POST /echo {"name":"__throw__",...}    -> 500, next echo 200 (quarantine)
+POST /echo {"name":"__spin__",...}     -> 500 step budget, next echo 200
 ```
 
-Bench skipped: Oracle busy with other bench workers (load >2); c1 bench owed
-before any speed claim. Per-request sandbox creation cost is the open question
-vs Velqu's pooled QuickJS contexts.
+Bench (Oracle arm64 container, sequential, shared 2-core box loadavg
+~1.1-2.9, same-box loadgen, errors=0; full receipt in the Velqu Blood
+thread workspace): echo valid c1 p50 pooled **0.21/0.27 ms** vs
+fresh-sandbox 0.38/0.31 ms vs Rust minimal rquickjs pooled fixture
+0.24/0.22 ms. Pooling closes most of the c1 gap to pooled QuickJS but does
+not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
+5.8 MB (recycle 1,000) vs fresh 4.5 MB vs Rust fixture 5.7 MB.
 
 ## Gaps / next slices
 
 1. Contract codegen: generate validation + Treaty + OpenAPI from contract.js
    (build-time script), instead of hand-written validation.
-2. Handler loading from files + hot reload (BloodJS `hot_reload_module`),
-   pooled/reused SandboxHost vs per-request.
+2. Handler loading from files + hot reload (BloodJS `hot_reload_module`);
+   remove the `__leak__`/`__check__`/`__spin__`/`__throw__` test hooks.
 3. QPack codec in Blood or JS.
-4. Bench c1/c10/c50 vs Velqu Rust on same fixture, quiet box.
+4. Multi-worker pooling (one host per reactor shard) once pkg/http
+   sharding is wired; today one host serializes handler execution.
 5. TLS only behind a terminator until Blood TLS is audited.

@@ -1,8 +1,14 @@
 namespace velqu
 
 // Velqu-Blood spike: Blood host (pkg/http) + BloodJS handler.
-// Contract validation lives in the JS handler (handler.js, embedded below);
-// host only routes, sandboxes (step/memory limits), and maps status.
+// Contract validation lives in the JS handler; host only routes, sandboxes
+// (step/memory limits), and maps status.
+//
+// HANDLER_JS below is the SINGLE source of the handler (the old handler.js
+// copy was removed to kill drift; contract codegen from contract.js is the
+// planned replacement). It is evaluated ONCE per SandboxHost; requests call
+// the persisted __velquCall closure, which resets global state before each
+// call so one request cannot pollute the next (see install wrapper).
 const HANDLER_JS: str = """
 function handleEcho(raw) {
   let data;
@@ -13,55 +19,178 @@ function handleEcho(raw) {
   if (typeof data.count !== "number" || !isFinite(data.count)) {
     return JSON.stringify({error: "count: required number"});
   }
+  // Spike test hooks (remove before any GA): prove state-leak reset and
+  // quarantine. __leak__ pollutes globals + poisons JSON, __check__ reports
+  // whether pollution survived, __spin__ burns the step budget, __throw__
+  // raises. Normal contract traffic never uses these names.
+  if (data.name === "__check__") {
+    return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2,
+      leaked: typeof globalThis.__leaked !== "undefined"});
+  }
+  if (data.name === "__leak__") {
+    var out = JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
+    globalThis.__leaked = data.count;
+    globalThis.JSON = {parse: function() { throw new Error("poisoned"); }};
+    return out;
+  }
+  if (data.name === "__spin__") { while (true) {} }
+  if (data.name === "__throw__") { throw new Error("boom"); }
   return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
 }
-handleEcho(globalThis.__body || "{}");
+// Install the persisted entry point. The pristine handler lives in this
+// closure, out of handler reach. Before each call restore core builtins a
+// handler may have overwritten; after each call (even on throw) restore
+// __velquCall itself in case the handler replaced it.
+(function() {
+  var pristine = handleEcho;
+  // Writable core builtins only: Math is read-only in BloodJS, so it can
+  // neither be poisoned nor restored. Added globals cannot be enumerated
+  // from JS (globalThis keys/GOPN/for-in are empty in BloodJS v0.5.1), so
+  // the host prunes them after each request (see prune_globals).
+  var core = {JSON: JSON, Object: Object, Array: Array, String: String,
+              Number: Number, isFinite: isFinite};
+  var self = function(body) {
+    for (var k in core) globalThis[k] = core[k];
+    try { return pristine(body); }
+    finally { globalThis.__velquCall = self; }
+  };
+  globalThis.__velquCall = self;
+})();
 """
+const CALL_JS: str = "__velquCall(globalThis.__body)"
+// Recycle the pooled host after this many requests (heap-growth bound, same
+// idea as Velqu's pooled QuickJS quarantine). Errors recycle immediately.
+const RECYCLE_AFTER: u64 = 1000u64
 
-fn run_echo(body: str) -> http.Response {
+fn make_host() -> bloodjs.SandboxHost {
     let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
     opts.step_budget = 1_000_000u64
     opts.memory_limit = 16u64 * 1024u64 * 1024u64
     let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
-    let out = try {
-        let v: u64 = host.make_str(body)?
-        host.set_global("__body", v)?
-        let r: u64 = host.eval_sync("handler.js", HANDLER_JS)?
-        host.val_to_str(r)
-    } catch {
-        _ => return http.Response.text(500, "{\"error\":\"handler failed\"}")
-    }
-    let status = if out.starts_with("{\"error\"") { 400 } else { 200 }
-    let resp = http.Response.text(status, out)
-    resp.content_type = "application/json"
-    resp
+    // Evaluate the handler once; requests reuse the persisted closure.
+    // Init failure leaves a host whose first call fails and is quarantined.
+    let _init = try { host.eval_sync("handler.js", HANDLER_JS)? } catch { _ => 0u64 }
+    host
 }
 
-layer App.Velqu: http.App {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", 0)?
-        b.add(.Post, "/echo", 1)?
-    }
+struct Pool {
+    host: bloodjs.SandboxHost
+    served: u64
+    // Global name ids present right after handler install; anything added
+    // later is pruned after each request.
+    baseline: Vec<u32>
+}
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        match req.route_id {
-            1 => {
-                let body = std.text.from_utf8_lossy(req.body_bytes())
-                run_echo(body)
-            }
-            _ => {
-                let resp = http.Response.text(200, "{\"status\":\"ok\",\"service\":\"velqu-blood\"}")
-                resp.content_type = "application/json"
-                resp
-            }
+fn make_pool() -> Pool {
+    let host: bloodjs.SandboxHost = make_host()
+    // __body is set per request; seed it so it is part of the baseline.
+    let _seed = try {
+        let v: u64 = host.make_str("{}")?
+        host.set_global("__body", v)?
+    } catch { _ => () }
+    Pool { host, served: 0u64, baseline: host.vm.globals.keys() }
+}
+
+// Delete globals a request added. BloodJS exposes no JS-side enumeration of
+// globalThis (keys/GOPN/for-in all empty in v0.5.1), so this uses the pub
+// Vm.globals map; each pruned global leaves its 16B memory charge behind
+// until the periodic recycle, which bounds the accounting drift.
+fn prune_globals(mut p: Pool) {
+    for k in p.host.vm.globals.keys() {
+        let known: bool = false
+        for b in p.baseline.view_of() {
+            if b == k { known = true }
+        }
+        if !known {
+            let _removed = p.host.vm.globals.remove(k)
         }
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, std.tasks.PoolTasks, App.Velqu } {
+struct Reply {
+    status: u16
+    body: str
+}
+
+fn run_echo(mut p: Pool, body: str) -> Reply {
+    p.served += 1u64
+    if p.served > RECYCLE_AFTER {
+        p = make_pool()
+    }
+    let out = try {
+        let v: u64 = p.host.make_str(body)?
+        p.host.set_global("__body", v)?
+        let r: u64 = p.host.eval_sync("call.js", CALL_JS)?
+        p.host.val_to_str(r)
+    } catch {
+        _ => {
+            // Quarantine: a handler error / step-budget / memory failure
+            // poisons the host; replace it so the next request is clean.
+            p = make_pool()
+            return Reply { status: 500u16, body: "{\"error\":\"handler failed\"}" }
+        }
+    }
+    prune_globals(mut p)
+    let status: u16 = if out.starts_with("{\"error\"") { 400u16 } else { 200u16 }
+    Reply { status, body: out }
+}
+
+// The pooled SandboxHost has exactly one owner: this handler struct, driven
+// serially by pkg/http's single reactor loop (serve_handler ->
+// Reactor.dispatch_with_sockets), so no two requests ever touch the host
+// concurrently. Why not http.App layer state? SandboxHost/Vm is not Portable
+// (structural marker), so it cannot sit in a Mutex/Shared, and layer state
+// captures are immutable; a channel-fed actor worker also works (measured:
+// c1 echo p50 0.30ms, thread-wake latency eats the pooling win), so the
+// pool lives in the raw Handler the reactor owns mutably. Routing is the
+// host's job in Velqu anyway; here it is a method+path match.
+struct VelquHandler {
+    pool: Pool
+}
+
+fn span_str(rx: [u8], span: std.bytes.Span) -> str {
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    std.text.from_utf8_lossy(rx[start..end])
+}
+
+impl http.Handler for VelquHandler {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let path: str = span_str(rx, std.bytes.Span { off: req.head.target.off, len: req.head.path_len })
+        let answer: Reply = match req.head.method {
+            .Get => {
+                if path == "/health" {
+                    Reply { status: 200u16, body: "{\"status\":\"ok\",\"service\":\"velqu-blood\"}" }
+                } else if path == "/echo" {
+                    Reply { status: 405u16, body: "{\"error\":\"method not allowed\"}" }
+                } else {
+                    Reply { status: 404u16, body: "{\"error\":\"not found\"}" }
+                }
+            }
+            .Post => {
+                if path == "/echo" {
+                    run_echo(mut h.pool, span_str(rx, req.body))
+                } else if path == "/health" {
+                    Reply { status: 405u16, body: "{\"error\":\"method not allowed\"}" }
+                } else {
+                    Reply { status: 404u16, body: "{\"error\":\"not found\"}" }
+                }
+            }
+            _ => Reply { status: 405u16, body: "{\"error\":\"method not allowed\"}" },
+        }
+        let body_bytes: Vec<u8> = std.bytes.of_str(answer.body)
+        http.write_bytes_response(mut tx, answer.status, "application/json", body_bytes.view_of(), date, close)
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         std.sys.Stdio.eprintln("velqu-blood on 18089")
-        http.serve(18089)?
+        let listener: std.os.Fd = http.listen(18089u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let handler: VelquHandler = VelquHandler { pool: make_pool() }
+        http.serve_handler(listener, mut handler, http.Config {}, 10000u64)?
     }
 }
