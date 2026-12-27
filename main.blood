@@ -461,17 +461,52 @@ fn run_handler(mut p: Pool, route: str, body: str, mode: str) -> Reply {
     }
 }
 
-// The pooled SandboxHost has exactly one owner: this handler struct, driven
-// serially by pkg/http's single reactor loop (serve_handler ->
-// Reactor.dispatch_with_sockets), so no two requests ever touch the host
-// concurrently. Why not http.App layer state? SandboxHost/Vm is not Portable
-// (structural marker), so it cannot sit in a Mutex/Shared, and layer state
-// captures are immutable; a channel-fed actor worker also works (measured:
-// c1 echo p50 0.30ms, thread-wake latency eats the pooling win), so the
-// pool lives in the raw Handler the reactor owns mutably. Routing is the
-// host's job in Velqu anyway; here it is a method+path match.
+// Each pooled SandboxHost has exactly one owner: one shard's handler struct,
+// driven serially by that shard's pkg/http reactor loop, so no two requests
+// ever touch a host concurrently and no host is shared between threads.
+// Why not http.App layer state? SandboxHost/Vm is not Portable (structural
+// marker), so it cannot sit in a Mutex/Shared, and layer captures are
+// immutable; a channel-fed actor worker also works (measured: c1 echo p50
+// 0.30ms, thread-wake latency eats the pooling win), so each pool lives in
+// the raw Handler its reactor owns mutably. Multi-shard uses pkg/http's
+// listen_shards (SO_REUSEPORT listener per shard) + serve_sharded_until,
+// whose make_handler factory creates the handler (and its pool) per shard:
+// the kernel load-balances new connections across shards, with no channel
+// wake in the request path. Routing is the host's job in Velqu anyway; here
+// it is a method+path match.
 struct VelquHandler {
     pool: Pool
+    shard: u64
+}
+
+fn make_shard_handler(shard: u64) -> VelquHandler {
+    VelquHandler { pool: make_pool(), shard }
+}
+
+fn close_shard_handler(move _h: VelquHandler) {}
+
+// Shard count from VELQU_SHARDS (decimal), clamped to 1..8; unset/invalid
+// falls back to the default. Default 2 matches the 2-core bench host;
+// VELQU_SHARDS=1 reproduces the original single-host behaviour.
+const DEFAULT_SHARDS: u64 = 2u64
+
+fn shard_count() -> u64 needs { std.sys.Env } {
+    let raw: str = try { std.os.env("VELQU_SHARDS")? } catch { _ => "" }
+    if raw == "" { return DEFAULT_SHARDS }
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let n: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= bytes.len() {
+            break
+        } else {
+            let c: u8 = bytes[i]
+            if c < 48u8 || c > 57u8 { return DEFAULT_SHARDS }
+            n = n * 10u64 + (c - 48u8).to_u64()
+            if n > 8u64 { return 8u64 }
+            continue(i + 1u64)
+        }
+    }
+    if n < 1u64 { 1u64 } else { n }
 }
 
 fn span_str(rx: [u8], span: std.bytes.Span) -> str {
@@ -528,10 +563,11 @@ fn known_path(path: str) -> bool {
 
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        std.sys.Stdio.eprintln("velqu-blood on 18089")
-        let listener: std.os.Fd = http.listen(18089u16)?
-        defer std.sys.Net.close_quiet(move listener)
-        let handler: VelquHandler = VelquHandler { pool: make_pool() }
-        http.serve_handler(listener, mut handler, http.Config {}, 10000u64)?
+        let shards: u64 = shard_count()
+        std.sys.Stdio.eprintln("velqu-blood on 18089 shards=$shards")
+        let listeners: http.ListenerShards = http.listen_shards(http.ANY_ADDR, 18089u16, shards)?
+        defer listeners.close()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        http.serve_sharded_until(listeners.borrowed().view_of(), stop, 1000u64, make_shard_handler, close_shard_handler)?
     }
 }
