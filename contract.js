@@ -1,11 +1,12 @@
 // Velqu contract (spike): ONE source of truth.
 // tools/codegen.py reads the JSON object below and generates:
 //   generated/validation.js  (request + response validators)
-//   generated/treaty.js      (Treaty client)
-//   generated/openapi.json   (OpenAPI 3.1)
+//   generated/treaty.js      (Treaty client, JSON + QPack modes)
+//   generated/openapi.json   (OpenAPI 3.1, JSON + QPack media types)
+//   generated/qpack.js       (QPack binary codec, field-id = field order)
 //   generated/handler.js     (runtime handler, injected into main.blood)
+//   routing table            (injected into main.blood GENERATED ROUTING)
 // Keep the object JSON-compatible (quoted keys) so codegen needs no JS eval.
-// QPack is NOT generated yet — see README gaps.
 export const contract = {
   "health": {
     "method": "GET", "path": "/health",

@@ -20,9 +20,13 @@ for name, route in contract.items():
     assert op["operationId"] == name, op
     got_resp = op["responses"]["200"]["content"]["application/json"]["schema"]
     assert got_resp == schema(route["response"]), (name, got_resp)
+    got_qp = op["responses"]["200"]["content"]["application/x-qpack"]["schema"]
+    assert got_qp == schema(route["response"]), (name, got_qp)
     if route.get("body"):
         got_body = op["requestBody"]["content"]["application/json"]["schema"]
         assert got_body == schema(route["body"]), (name, got_body)
+        got_qbody = op["requestBody"]["content"]["application/x-qpack"]["schema"]
+        assert got_qbody == schema(route["body"]), (name, got_qbody)
     else:
         assert "requestBody" not in op, name
     print(f"ok openapi {route['method']} {route['path']} ({name})")
