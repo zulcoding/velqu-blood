@@ -16,6 +16,7 @@ function handleEcho(raw) {
   }
   return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
 }
+globalThis.handleEcho = handleEcho;
 handleEcho(globalThis.__body || "{}");
 """
 const BODY: str = "{\"name\":\"rizky\",\"count\":21}"
@@ -28,33 +29,34 @@ fn make_host() -> bloodjs.SandboxHost {
     bloodjs.SandboxHost.new(opts)
 }
 
-fn call_full(host: bloodjs.SandboxHost) -> u64 fails { bloodjs.JsError } {
+fn call_full(mut host: bloodjs.SandboxHost) -> u64 fails { bloodjs.JsError } {
     let v: u64 = host.make_str(BODY)?
     host.set_global("__body", v)?
     let r: u64 = host.eval_sync("handler.js", HANDLER_JS)?
     host.val_to_str(r).len()
 }
 
-pub fn main() fails { bloodjs.JsError } {
+pub fn main() needs { std.sys.Stdio } fails { bloodjs.JsError } {
     // Warmup + correctness.
     let warm: bloodjs.SandboxHost = make_host()
-    let sink: u64 = call_full(warm)?
+    let sink: u64 = call_full(mut warm)?
     std.sys.Stdio.eprintln("sink=$sink")
 
     // Fresh host per call (current velqu-blood run_echo).
     let t0: u64 = std.perf.now_ns()
     for _ in 0u64..N {
-        sink += call_full(make_host())?
+        let h: bloodjs.SandboxHost = make_host()
+        sink += call_full(mut h)?
     }
     let fresh_ns: u64 = (std.perf.now_ns() - t0) / N
     std.sys.Stdio.eprintln("blood fresh-host per call: $fresh_ns ns/op (n=$N) sink=$sink")
 
     // Reused host, full handler source re-eval per call.
     let host: bloodjs.SandboxHost = make_host()
-    sink += call_full(host)?
+    sink += call_full(mut host)?
     let t1: u64 = std.perf.now_ns()
     for _ in 0u64..N {
-        sink += call_full(host)?
+        sink += call_full(mut host)?
     }
     let reuse_ns: u64 = (std.perf.now_ns() - t1) / N
     std.sys.Stdio.eprintln("blood reused-host re-eval per call: $reuse_ns ns/op (n=$N) sink=$sink")

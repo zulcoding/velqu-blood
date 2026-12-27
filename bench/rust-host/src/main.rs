@@ -22,9 +22,11 @@ function handleEcho(raw) {
 "#;
 
 struct Engine {
-    _rt: Runtime,
-    ctx: Context,
+    // Drop order matters: handler/context must drop before the Runtime,
+    // else JS_FreeRuntime asserts on a non-empty gc_obj_list.
     handler: Persistent<Function<'static>>,
+    ctx: Context,
+    _rt: Runtime,
 }
 
 fn make_engine() -> Engine {
@@ -36,7 +38,7 @@ fn make_engine() -> Engine {
         let f: Function = ctx.globals().get("handleEcho").expect("get handleEcho");
         Persistent::save(&ctx, f)
     });
-    Engine { _rt: rt, ctx, handler }
+    Engine { handler, ctx, _rt: rt }
 }
 
 impl Engine {
