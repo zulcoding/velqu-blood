@@ -4,7 +4,7 @@ Package {
     entry: "velqu.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "bloodjs", source: .Git { url: "https://github.com/bona-sh/bloodjs.git", tag: "v0.5.1" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "bloodjs", source: .Git { url: "https://github.com/bona-sh/bloodjs.git", rev: "ea1c5589c39ca56785f7afa4aa7827c7ed6d210b" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

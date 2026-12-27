@@ -54,7 +54,11 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   finish on the version they started with. Broken syntax, load-time
   throw, failed probe, unreadable or >1 MiB file: rejected, previous
   version keeps serving, rejection logged; the same stamp is not retried
-  until the file changes again. Unset env = embedded handler, exactly the
+  until the file changes again. If a shard's own swap rebuild/probe
+  fails transiently, it keeps serving the old pool and retries with
+  quadratic backoff (capped at 64 skipped requests); its version marker
+  advances only on a successful swap, so it converges once the cause
+  clears without another file edit. Unset env = embedded handler, exactly the
   pre-reload behaviour. Security: the path comes only from the operator's
   environment — never from a request body or remote source, and there is
   no reload endpoint. BloodJS `hot_reload_module` exists only on
