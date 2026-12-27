@@ -12,8 +12,20 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
 ## What runs
 
 - `GET /health` → `{"status":"ok","service":"velqu-blood"}`
-- `POST /echo` — JS handler validates contract (`name: string`, `count: number`,
+- `POST /echo` — generated validation (`name: string`, `count: number`,
   both required), returns `{name, count, doubled}`; invalid → `400 {"error":...}`
+- `POST /sum` — second contract route (`{a,b}` → `{sum}`), proving codegen
+  is not echo-hardcoded: validation, Treaty method and OpenAPI path all
+  generated from its contract entry with no manual generated edits.
+- **Contract codegen**: `contract.js` is the one source; `tools/codegen.py`
+  (Python stdlib, contract is JSON so no JS eval) deterministically
+  generates `generated/validation.js` (request+response validators),
+  `generated/treaty.js` (fetch Treaty client, validates client-side),
+  `generated/openapi.json` (OpenAPI 3.1) and `generated/handler.js`
+  (validation+dispatch+`handlers.js` impls), injected into `main.blood`
+  between GENERATED markers so the binary runs exactly the generated code.
+  Response bodies are validated against the contract before leaving the
+  sandbox (`{"fatal":...}` → 500 on mismatch).
 - Handler sandboxed on a **pooled** BloodJS `SandboxHost`: handler evaluated
   once, persisted `__velquCall` closure per request, step budget 1,000,000
   (reset per host-started run) + memory limit 16 MiB per request, no ambient
@@ -27,9 +39,14 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   layer captures are immutable. A channel-fed actor worker also works but
   measured slower (thread-wake latency eats the pooling win).
 
-Files: `main.blood` (host + handler, single source — the old `handler.js`
-copy was removed to kill drift), `contract.js` (contract source of truth,
-spike form), `smoke.sh` (contract + leak/quarantine smoke).
+Files: `contract.js` (source of truth), `handlers.js` (impls only, no
+validation), `tools/codegen.py`, `generated/*` (committed, header-marked),
+`main.blood` (host + generated handler), `smoke.sh`,
+`tools/check_parity.py` (OpenAPI == contract assert),
+`tools/treaty_smoke.mjs` (Treaty vs raw fetch assert).
+Test hooks (`__leak__`/`__check__`/`__spin__`/`__throw__`) are NOT in the
+default generated handler; they exist only in a `--test-hooks` codegen
+build for smoke, then default codegen is restored.
 
 ## Architecture mapping Velqu Rust → Blood
 
@@ -37,10 +54,10 @@ spike form), `smoke.sh` (contract + leak/quarantine smoke).
 |---|---|---|
 | Rust HTTP host | Blood `pkg/http` raw `http.Handler` + own routing | yes, routes match; `http.App` layer state cannot hold a pooled SandboxHost (not Portable) |
 | QuickJS-NG TS handlers | BloodJS JS handlers (`eval_sync`) | yes for plain JS; TS needs transpile step, BloodJS ES2015–2020 with gaps (Test262 ~70.5%) |
-| Contract → validation | contract.js + hand-written JS validation | partial: validation yes, codegen no |
-| Contract → Treaty client | — | **gap**: no codegen yet |
-| Contract → OpenAPI | — | **gap** |
-| QPack binary codec | — | **gap** |
+| Contract → validation | generated from contract.js (request+response) | yes |
+| Contract → Treaty client | generated `generated/treaty.js` | yes, fetch-based |
+| Contract → OpenAPI | generated `generated/openapi.json` 3.1 | yes |
+| QPack binary codec | — | **gap**: design only (below) |
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
 | Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
 
@@ -70,13 +87,34 @@ fresh-sandbox 0.38/0.31 ms vs Rust minimal rquickjs pooled fixture
 not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
 5.8 MB (recycle 1,000) vs fresh 4.5 MB vs Rust fixture 5.7 MB.
 
+## Codegen evidence (Oracle arm64 container velqu-bench, 2026-12-27)
+
+- Deterministic: codegen run twice locally and in the container gives
+  identical sha256 for `generated/*` + `main.blood` (handler.js
+  `e4c30fb8…`, openapi.json `fdb0e70f…`, treaty.js `ed5116c8…`,
+  validation.js `c061f530…`, main.blood `5ab6d758…`).
+- `tools/check_parity.py`: OpenAPI paths/methods/schema == contract for
+  health/echo/sum. `blood check` ok, release build ok, binary 3,213,504 B.
+- Default build live: health/echo/sum 200, sum-missing 400
+  `b: required number`, test-hook names inert (normal echo, no `leaked`
+  field; `__leak__` absent from generated handler + main.blood).
+- Treaty (`node tools/treaty_smoke.mjs` from Oracle host against the
+  container server): health/echo/sum results identical to raw fetch;
+  invalid echo and missing-field sum reject client-side with the contract
+  error. Exit 0.
+- `--test-hooks` build: full `smoke.sh` 19/19 ok (contract routes incl.
+  sum, leak→`leaked:false`, throw/spin quarantine, 404/405 incl. sum and
+  POST /health). Default codegen restored and rebuilt after.
+
 ## Gaps / next slices
 
-1. Contract codegen: generate validation + Treaty + OpenAPI from contract.js
-   (build-time script), instead of hand-written validation.
-2. Handler loading from files + hot reload (BloodJS `hot_reload_module`);
-   remove the `__leak__`/`__check__`/`__spin__`/`__throw__` test hooks.
-3. QPack codec in Blood or JS.
-4. Multi-worker pooling (one host per reactor shard) once pkg/http
+1. QPack codec: not generated. Design sketch: contract route/field order
+   gives stable field ids; encode body as varint-tagged fields
+   (id<<3|wiretype, string=length-prefixed, number=f64 or varint when
+   integral, boolean=1 byte), generated JS encode/decode + Blood host
+   content-type switch. Needs a parity oracle vs JSON before claiming.
+2. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
+3. Multi-worker pooling (one host per reactor shard) once pkg/http
    sharding is wired; today one host serializes handler execution.
-5. TLS only behind a terminator until Blood TLS is audited.
+   Routing table in main.blood is still hand-mirrored from contract.js.
+4. TLS only behind a terminator until Blood TLS is audited.
