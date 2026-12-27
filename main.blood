@@ -1,0 +1,67 @@
+namespace velqu
+
+// Velqu-Blood spike: Blood host (pkg/http) + BloodJS handler.
+// Contract validation lives in the JS handler (handler.js, embedded below);
+// host only routes, sandboxes (step/memory limits), and maps status.
+const HANDLER_JS: str = """
+function handleEcho(raw) {
+  let data;
+  try { data = JSON.parse(raw); } catch (e) { return JSON.stringify({error: "invalid json"}); }
+  if (typeof data.name !== "string" || data.name.length === 0) {
+    return JSON.stringify({error: "name: required string"});
+  }
+  if (typeof data.count !== "number" || !isFinite(data.count)) {
+    return JSON.stringify({error: "count: required number"});
+  }
+  return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
+}
+handleEcho(globalThis.__body || "{}");
+"""
+
+fn run_echo(body: str) -> http.Response {
+    let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
+    opts.step_budget = 1_000_000u64
+    opts.memory_limit = 16u64 * 1024u64 * 1024u64
+    let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
+    let out = try {
+        let v: u64 = host.make_str(body)?
+        host.set_global("__body", v)?
+        let r: u64 = host.eval_sync("handler.js", HANDLER_JS)?
+        host.val_to_str(r)
+    } catch {
+        _ => return http.Response.text(500, "{\"error\":\"handler failed\"}")
+    }
+    let status = if out.starts_with("{\"error\"") { 400 } else { 200 }
+    let resp = http.Response.text(status, out)
+    resp.content_type = "application/json"
+    resp
+}
+
+layer App.Velqu: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/echo", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => {
+                let body = std.text.from_utf8_lossy(req.body_bytes())
+                run_echo(body)
+            }
+            _ => {
+                let resp = http.Response.text(200, "{\"status\":\"ok\",\"service\":\"velqu-blood\"}")
+                resp.content_type = "application/json"
+                resp
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, App.Velqu } {
+        std.sys.Stdio.eprintln("velqu-blood on 18089")
+        http.serve(18089)?
+    }
+}
