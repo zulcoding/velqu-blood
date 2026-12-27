@@ -52,12 +52,12 @@ build for smoke, then default codegen is restored.
 
 | Velqu (Rust) | velqu-blood | Carries? |
 |---|---|---|
-| Rust HTTP host | Blood `pkg/http` raw `http.Handler` + own routing | yes, routes match; `http.App` layer state cannot hold a pooled SandboxHost (not Portable) |
+| Rust HTTP host | Blood `pkg/http` raw `http.Handler` + generated routing table | yes; routing generated from contract.js into main.blood, no hand-mirror; `http.App` layer state cannot hold a pooled SandboxHost (not Portable) |
 | QuickJS-NG TS handlers | BloodJS JS handlers (`eval_sync`) | yes for plain JS; TS needs transpile step, BloodJS ES2015–2020 with gaps (Test262 ~70.5%) |
 | Contract → validation | generated from contract.js (request+response) | yes |
 | Contract → Treaty client | generated `generated/treaty.js` | yes, fetch-based |
 | Contract → OpenAPI | generated `generated/openapi.json` 3.1 | yes |
-| QPack binary codec | — | **gap**: design only (below) |
+| QPack binary codec | generated `generated/qpack.js` + host content-type switch | yes, parity-oracle proven vs JSON (below); spike format, not Velqu QPack wire-compatible |
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
 | Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
 
@@ -106,15 +106,53 @@ not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
   sum, leak→`leaked:false`, throw/spin quarantine, 404/405 incl. sum and
   POST /health). Default codegen restored and rebuilt after.
 
+## Routing + QPack evidence (Oracle arm64 container velqu-bench, 2026-12-27)
+
+- Routing table is GENERATED: codegen injects `route_name`/`known_path`
+  Blood functions into main.blood (GENERATED ROUTING markers) from
+  contract.js. Proof: adding a temporary `GET /ping` route to contract.js
+  (+ impl) and rerunning codegen put `/ping` into the routing table,
+  Treaty and OpenAPI with no manual main.blood edit; reverting restored
+  byte-identical digests. 404 unknown path / 405 known path wrong method
+  verified in smoke + QPack parity.
+- QPack spike format: varint-tagged fields, tag = (field_id<<3)|wire,
+  field_id = contract field order per body/response schema; wire 0 =
+  varint (boolean 0/1, integer number zigzag), wire 2 = length-prefixed
+  bytes (string UTF-8; non-integer number as ASCII decimal — exact JS
+  round-trip, spike simplification instead of f64 bits). Unknown field
+  ids skipped (mirrors JSON additionalProperties), duplicates last-wins,
+  wrong wire type / missing field give the same validation error as JSON,
+  malformed bytes give `400 invalid qpack`. Errors encode as
+  `{error, kind}` fields. Content-type `application/x-qpack` switches
+  request+response; Treaty `createClient(base, fetch, {qpack: true})`.
+  Host<->JS crossing is string-only in BloodJS, so wire bytes cross that
+  boundary as hex internally; the HTTP wire stays binary. This is NOT
+  wire-compatible with Velqu Rust QPack.
+- Parity oracle `tools/check_qpack_parity.mjs` vs live server: corpus
+  echo/sum/health valid, unicode+astral, fractional, missing, wrong-type,
+  unknown-field, duplicate-field, malformed, unknown wire type, trailing
+  truncated varint, 404/405 — JSON and QPack agree on status + decoded
+  payload/error. Treaty QPack == Treaty JSON. Round-trip all routes.
+  Deterministic decoder fuzz 2,000 mutated/random inputs: 152 decoded,
+  1,848 clean `invalid qpack`/`validation:` errors, 0 unclean; live fuzz
+  50 random bodies -> only 200/400, health ok after.
+- Sizes (honest): echo req JSON 27B vs QPack 9B, resp 40B vs 11B; sum
+  req 15B vs 4B, resp 10B vs 2B; health resp 39B vs 17B; fractional sum
+  req 19B vs 12B (decimal strings); error resp barely smaller (33B vs
+  30B, kind field overhead).
+- Deterministic codegen digests identical local + container; blood check
+  ok, release build ok, binary 3,213,504 B; `--test-hooks` smoke 19/19,
+  default restored (no `__leak__` in generated handler/main.blood).
+  Two bugs found+fixed on the way: regex backslash cannot live in the
+  Blood string literal the handler is injected into (decimal validation
+  is a manual scan now), and BloodJS `String.fromCharCode(surrogate)`
+  mangles astral characters (decoder uses `String.fromCodePoint`).
+
 ## Gaps / next slices
 
-1. QPack codec: not generated. Design sketch: contract route/field order
-   gives stable field ids; encode body as varint-tagged fields
-   (id<<3|wiretype, string=length-prefixed, number=f64 or varint when
-   integral, boolean=1 byte), generated JS encode/decode + Blood host
-   content-type switch. Needs a parity oracle vs JSON before claiming.
-2. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
-3. Multi-worker pooling (one host per reactor shard) once pkg/http
+1. Multi-worker pooling (one host per reactor shard) once pkg/http
    sharding is wired; today one host serializes handler execution.
-   Routing table in main.blood is still hand-mirrored from contract.js.
+2. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
+3. QPack hardening: f64 wire type instead of decimal strings, nested
+   objects/arrays in contract, Velqu Rust QPack wire compatibility.
 4. TLS only behind a terminator until Blood TLS is audited.

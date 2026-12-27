@@ -29,6 +29,24 @@
                   ],
                   "additionalProperties": true
                 }
+              },
+              "application/x-qpack": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "service": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "service"
+                  ],
+                  "additionalProperties": true
+                }
               }
             }
           },
@@ -48,6 +66,24 @@
                   ],
                   "additionalProperties": true
                 }
+              },
+              "application/x-qpack": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "kind"
+                  ],
+                  "additionalProperties": true
+                }
               }
             }
           }
@@ -62,6 +98,28 @@
             "description": "ok",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "count": {
+                      "type": "number"
+                    },
+                    "doubled": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "count",
+                    "doubled"
+                  ],
+                  "additionalProperties": true
+                }
+              },
+              "application/x-qpack": {
                 "schema": {
                   "type": "object",
                   "properties": {
@@ -101,6 +159,24 @@
                   ],
                   "additionalProperties": true
                 }
+              },
+              "application/x-qpack": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "kind"
+                  ],
+                  "additionalProperties": true
+                }
               }
             }
           }
@@ -109,6 +185,24 @@
           "required": true,
           "content": {
             "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "name",
+                  "count"
+                ],
+                "additionalProperties": true
+              }
+            },
+            "application/x-qpack": {
               "schema": {
                 "type": "object",
                 "properties": {
@@ -150,6 +244,20 @@
                   ],
                   "additionalProperties": true
                 }
+              },
+              "application/x-qpack": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "sum": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "sum"
+                  ],
+                  "additionalProperties": true
+                }
               }
             }
           },
@@ -169,6 +277,24 @@
                   ],
                   "additionalProperties": true
                 }
+              },
+              "application/x-qpack": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "kind"
+                  ],
+                  "additionalProperties": true
+                }
               }
             }
           }
@@ -177,6 +303,24 @@
           "required": true,
           "content": {
             "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "a": {
+                    "type": "number"
+                  },
+                  "b": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "a",
+                  "b"
+                ],
+                "additionalProperties": true
+              }
+            },
+            "application/x-qpack": {
               "schema": {
                 "type": "object",
                 "properties": {

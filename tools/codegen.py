@@ -4,12 +4,14 @@
 Reads contract.js (JSON-compatible object) + handlers.js (impls) and
 generates, deterministically (same input -> byte-identical output):
   generated/validation.js  request/response validators per route
-  generated/treaty.js      Treaty client (fetch-based, validates bodies)
-  generated/openapi.json   OpenAPI 3.1 document
+  generated/treaty.js      Treaty client (fetch-based, validates bodies;
+                           JSON default, QPack with {qpack: true})
+  generated/openapi.json   OpenAPI 3.1 document (JSON + QPack media types)
+  generated/qpack.js       QPack binary codec (field-id = contract order)
   generated/handler.js     runtime handler (validation + dispatch + impls)
-and injects generated/handler.js into main.blood between the
-BEGIN/END GENERATED HANDLER markers, so the shipped binary runs exactly
-the generated code.
+and injects generated/handler.js plus the generated routing table into
+main.blood between GENERATED markers, so the shipped binary runs exactly
+the generated code and routing can never hand-mirror drift.
 
 Python stdlib only: no JS eval of the contract (it is JSON), no deps,
 available in the Oracle bench container and anywhere else.
@@ -82,7 +84,223 @@ def gen_validation(contract: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
-def gen_treaty(contract: dict, validation: str) -> str:
+QPACK_JS = r'''
+// QPack spike codec: varint-tagged fields, tag = (field_id << 3) | wire.
+// field_id = field order in contract.js (per body/response schema).
+// wire 0 = unsigned varint (boolean 0/1; integer number zigzag-encoded)
+// wire 2 = varint length + bytes (string as UTF-8; non-integer number as
+//          ASCII decimal, exact JS number round-trip — spike simplification
+//          instead of f64 bits, see README)
+// Unknown field ids are skipped by wire type (forward compat, mirroring
+// JSON additionalProperties); duplicates: last wins (like JSON.parse).
+// Plain JS only (no TextEncoder/DataView) so it runs in BloodJS sandbox.
+var QPACK_SCHEMAS = __SCHEMAS__;
+var QPACK_ERROR_FIELDS = [["error", "string"], ["kind", "string"]];
+function qpFail(msg) { throw new Error("invalid qpack: " + msg); }
+function qpVarint(out, n) {
+  while (n >= 128) { out.push((n % 128) + 128); n = Math.floor(n / 128); }
+  out.push(n);
+}
+function qpReadVarint(bytes, pos) {
+  var result = 0, shift = 1, count = 0;
+  while (true) {
+    if (pos.i >= bytes.length) qpFail("truncated varint");
+    var b = bytes[pos.i]; pos.i++; count++;
+    result += (b % 128) * shift;
+    if (result > 9007199254740991) qpFail("varint overflow");
+    if (b < 128) return result;
+    shift *= 128;
+    if (count >= 10) qpFail("varint too long");
+  }
+}
+function qpUtf8Encode(s, out) {
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      var c2 = s.charCodeAt(i + 1);
+      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+        c = 0x10000 + (c - 0xd800) * 0x400 + (c2 - 0xdc00); i++;
+      }
+    }
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) { out.push(0xc0 + Math.floor(c / 64)); out.push(0x80 + (c % 64)); }
+    else if (c < 0x10000) {
+      out.push(0xe0 + Math.floor(c / 4096));
+      out.push(0x80 + (Math.floor(c / 64) % 64)); out.push(0x80 + (c % 64));
+    } else {
+      out.push(0xf0 + Math.floor(c / 262144));
+      out.push(0x80 + (Math.floor(c / 4096) % 64));
+      out.push(0x80 + (Math.floor(c / 64) % 64)); out.push(0x80 + (c % 64));
+    }
+  }
+}
+function qpUtf8Decode(bytes, start, len) {
+  var s = "", i = start, end = start + len;
+  while (i < end) {
+    var b = bytes[i], c, need;
+    if (b < 0x80) { c = b; need = 0; }
+    else if (b >= 0xc2 && b <= 0xdf) { c = b % 32; need = 1; }
+    else if (b >= 0xe0 && b <= 0xef) { c = b % 16; need = 2; }
+    else if (b >= 0xf0 && b <= 0xf4) { c = b % 8; need = 3; }
+    else qpFail("bad utf8 lead byte");
+    if (i + need >= end + (need === 0 ? 1 : 0) && need > 0 && i + need >= end) {
+      if (i + need > end - 1) qpFail("truncated utf8");
+    }
+    for (var j = 1; j <= need; j++) {
+      var cb = bytes[i + j];
+      if (cb < 0x80 || cb > 0xbf) qpFail("bad utf8 continuation");
+      c = c * 64 + (cb % 64);
+    }
+    if ((need === 2 && c < 0x800) || (need === 3 && c < 0x10000) ||
+        c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) qpFail("bad utf8 codepoint");
+    i += need + 1;
+    if (c < 0x10000) s += String.fromCharCode(c);
+    else if (typeof String.fromCodePoint === "function") {
+      // BloodJS strings are codepoint-indexed; fromCharCode(surrogate)
+      // would mangle astral characters into replacement chars.
+      s += String.fromCodePoint(c);
+    } else {
+      c -= 0x10000;
+      s += String.fromCharCode(0xd800 + Math.floor(c / 0x400));
+      s += String.fromCharCode(0xdc00 + (c % 0x400));
+    }
+  }
+  return s;
+}
+function qpIsDecimal(s) {
+  // Manual scan (no regex: backslash escapes cannot live in the Blood
+  // string literal the handler is injected into).
+  var i = 0, digits = 0;
+  if (s.charAt(i) === "-") i++;
+  while (i < s.length && s.charAt(i) >= "0" && s.charAt(i) <= "9") { i++; digits++; }
+  if (s.charAt(i) === ".") {
+    i++;
+    var frac = 0;
+    while (i < s.length && s.charAt(i) >= "0" && s.charAt(i) <= "9") { i++; frac++; }
+    if (frac === 0) return false;
+  }
+  if (digits === 0) return false;
+  if (s.charAt(i) === "e" || s.charAt(i) === "E") {
+    i++;
+    if (s.charAt(i) === "+" || s.charAt(i) === "-") i++;
+    var exp = 0;
+    while (i < s.length && s.charAt(i) >= "0" && s.charAt(i) <= "9") { i++; exp++; }
+    if (exp === 0) return false;
+  }
+  return i === s.length;
+}
+
+function qpEncodeFields(fields, obj) {
+  var out = [];
+  for (var id = 0; id < fields.length; id++) {
+    var field = fields[id][0], typ = fields[id][1], v = obj[field];
+    if (v === undefined) continue;
+    if (typ === "string") {
+      qpVarint(out, id * 8 + 2);
+      var tmp = []; qpUtf8Encode(v, tmp);
+      qpVarint(out, tmp.length);
+      for (var i = 0; i < tmp.length; i++) out.push(tmp[i]);
+    } else if (typ === "boolean") {
+      qpVarint(out, id * 8); qpVarint(out, v ? 1 : 0);
+    } else if (v === Math.floor(v) && Math.abs(v) <= 4503599627370495) {
+      qpVarint(out, id * 8); qpVarint(out, v >= 0 ? v * 2 : -v * 2 - 1);
+    } else {
+      qpVarint(out, id * 8 + 2);
+      var dec = String(v), tmp2 = [];
+      qpUtf8Encode(dec, tmp2);
+      qpVarint(out, tmp2.length);
+      for (var j = 0; j < tmp2.length; j++) out.push(tmp2[j]);
+    }
+  }
+  return out;
+}
+function qpDecodeFields(fields, bytes) {
+  if (!bytes || bytes.length > 1048576) qpFail("oversize");
+  var obj = {}, pos = {i: 0}, seen = 0;
+  while (pos.i < bytes.length) {
+    if (++seen > 10000) qpFail("too many fields");
+    var tag = qpReadVarint(bytes, pos);
+    var id = Math.floor(tag / 8), wire = tag % 8;
+    if (wire !== 0 && wire !== 2) qpFail("unknown wire type " + wire);
+    var known = id < fields.length;
+    var field = known ? fields[id][0] : null;
+    var typ = known ? fields[id][1] : null;
+    if (wire === 0) {
+      var n = qpReadVarint(bytes, pos);
+      if (!known) continue;
+      if (typ === "boolean") {
+        if (n !== 0 && n !== 1) throw new Error("validation:" + field + ": required boolean");
+        obj[field] = n === 1;
+      } else if (typ === "number") {
+        obj[field] = n % 2 === 0 ? n / 2 : -(n + 1) / 2;
+      } else throw new Error("validation:" + field + ": required " + typ);
+    } else {
+      var len = qpReadVarint(bytes, pos);
+      if (len > bytes.length - pos.i) qpFail("truncated bytes");
+      if (known) {
+        if (typ === "string") obj[field] = qpUtf8Decode(bytes, pos.i, len);
+        else if (typ === "number") {
+          var dec = qpUtf8Decode(bytes, pos.i, len);
+          if (!qpIsDecimal(dec)) {
+            throw new Error("validation:" + field + ": required number");
+          }
+          var num = Number(dec);
+          if (!isFinite(num)) throw new Error("validation:" + field + ": required number");
+          obj[field] = num;
+        } else throw new Error("validation:" + field + ": required " + typ);
+      }
+      pos.i += len;
+    }
+  }
+  return obj;
+}
+function qpHexEncode(bytes) {
+  var hex = "0123456789abcdef", s = "";
+  for (var i = 0; i < bytes.length; i++) {
+    s += hex.charAt(Math.floor(bytes[i] / 16)) + hex.charAt(bytes[i] % 16);
+  }
+  return s;
+}
+function qpHexDecode(s) {
+  if (s.length % 2 !== 0) qpFail("odd hex");
+  var out = [];
+  for (var i = 0; i < s.length; i += 2) {
+    var v = parseInt(s.substring(i, i + 2), 16);
+    if (isNaN(v)) qpFail("bad hex");
+    out.push(v);
+  }
+  return out;
+}
+function qpackEncodeBody(route, obj) { return qpEncodeFields(QPACK_SCHEMAS[route].body, obj); }
+function qpackDecodeBody(route, bytes) { return qpDecodeFields(QPACK_SCHEMAS[route].body, bytes); }
+function qpackEncodeResponse(route, obj) { return qpEncodeFields(QPACK_SCHEMAS[route].response, obj); }
+function qpackDecodeResponse(route, bytes) { return qpDecodeFields(QPACK_SCHEMAS[route].response, bytes); }
+function qpackEncodeError(error, kind) {
+  return qpEncodeFields(QPACK_ERROR_FIELDS, {error: error, kind: kind});
+}
+function qpackDecodeError(bytes) { return qpDecodeFields(QPACK_ERROR_FIELDS, bytes); }
+'''
+
+
+def gen_qpack(contract: dict, exported: bool) -> str:
+    schemas = {
+        name: {
+            "body": [[f, t] for f, t in route.get("body", {}).items()],
+            "response": [[f, t] for f, t in route["response"].items()],
+        }
+        for name, route in contract.items()
+    }
+    js = QPACK_JS.replace("__SCHEMAS__", json.dumps(schemas))
+    if exported:
+        js += (
+            "\nexport { QPACK_SCHEMAS, qpackEncodeBody, qpackDecodeBody,"
+            " qpackEncodeResponse, qpackDecodeResponse, qpackEncodeError,"
+            " qpackDecodeError, qpEncodeFields, qpDecodeFields,"
+            " qpHexEncode, qpHexDecode };\n"
+        )
+    return HEADER + js.lstrip("\n")
+
+def gen_treaty(contract: dict, validation: str, qpack: str) -> str:
     # Reuse the generated validators client-side (strip header + var maps
     # stay; they are plain JS). ESM export for Node/browsers with fetch.
     val = validation[len(HEADER):]
@@ -93,23 +311,47 @@ def gen_treaty(contract: dict, validation: str) -> str:
                 f"""    {name}: function (body) {{
       var err = validate_{name}_body(body);
       if (err) return Promise.reject(new Error(err));
-      return call("{route['method']}", "{route['path']}", body);
+      return call("{name}", "{route['method']}", "{route['path']}", body);
     }}"""
             )
         else:
             methods.append(
-                f'    {name}: function () {{ return call("{route["method"]}", "{route["path"]}"); }}'
+                f'    {name}: function () {{ return call("{name}", "{route["method"]}", "{route["path"]}"); }}'
             )
+    qp = qpack[len(HEADER):]
     return (
         HEADER
         + "// Treaty client: one typed method per contract route.\n"
+        + "// JSON by default; createClient(base, fetch, {qpack: true}) speaks\n"
+        + "// QPack binary (application/x-qpack) with identical validation.\n"
         + val
-        + """export function createClient(baseUrl, fetchImpl) {
+        + qp
+        + """export function createClient(baseUrl, fetchImpl, opts) {
   var doFetch = fetchImpl || fetch;
-  function call(method, path, body) {
-    var opts = {method: method, headers: {"content-type": "application/json"}};
-    if (body !== undefined) opts.body = JSON.stringify(body);
-    return doFetch(baseUrl + path, opts).then(function (res) {
+  var useQpack = !!(opts && opts.qpack);
+  function call(route, method, path, body) {
+    if (useQpack) {
+      var qopts = {method: method, headers: {
+        "content-type": "application/x-qpack",
+        "accept": "application/x-qpack"}};
+      if (body !== undefined) qopts.body = new Uint8Array(qpackEncodeBody(route, body));
+      return doFetch(baseUrl + path, qopts).then(function (res) {
+        return res.arrayBuffer().then(function (buf) {
+          var bytes = Array.prototype.slice.call(new Uint8Array(buf));
+          if (!res.ok) {
+            var decoded = {};
+            try { decoded = qpackDecodeError(bytes); } catch (ignore) {}
+            var e = new Error(decoded.error || ("http " + res.status));
+            e.status = res.status;
+            throw e;
+          }
+          return qpackDecodeResponse(route, bytes);
+        });
+      });
+    }
+    var opts2 = {method: method, headers: {"content-type": "application/json"}};
+    if (body !== undefined) opts2.body = JSON.stringify(body);
+    return doFetch(baseUrl + path, opts2).then(function (res) {
       return res.json().then(function (data) {
         if (!res.ok) {
           var e = new Error((data && data.error) || ("http " + res.status));
@@ -144,14 +386,20 @@ def gen_openapi(contract: dict) -> str:
             "responses": {
                 "200": {
                     "description": "ok",
-                    "content": {"application/json": {"schema": schema(route["response"])}},
+                    "content": {
+                        "application/json": {"schema": schema(route["response"])},
+                        "application/x-qpack": {"schema": schema(route["response"])},
+                    },
                 },
                 "400": {
                     "description": "contract validation failed",
                     "content": {
                         "application/json": {
                             "schema": schema({"error": "string"}),
-                        }
+                        },
+                        "application/x-qpack": {
+                            "schema": schema({"error": "string", "kind": "string"}),
+                        },
                     },
                 },
             },
@@ -159,7 +407,10 @@ def gen_openapi(contract: dict) -> str:
         if route.get("body"):
             op["requestBody"] = {
                 "required": True,
-                "content": {"application/json": {"schema": schema(route["body"])}},
+                "content": {
+                    "application/json": {"schema": schema(route["body"])},
+                    "application/x-qpack": {"schema": schema(route["body"])},
+                },
             }
         paths.setdefault(route["path"], {})[route["method"].lower()] = op
     doc = {
@@ -192,7 +443,7 @@ function testHook(data) {
 """
 
 
-def gen_handler(contract: dict, validation: str, test_hooks: bool) -> str:
+def gen_handler(contract: dict, validation: str, qpack: str, test_hooks: bool) -> str:
     val = validation[len(HEADER):]
     impls = (ROOT / "handlers.js").read_text()
     routes = json.dumps(
@@ -200,36 +451,62 @@ def gen_handler(contract: dict, validation: str, test_hooks: bool) -> str:
     )
     hook_call = (
         """
-    if (route === "echo") {
+    if (mode !== "qpack" && route === "echo") {
       var hooked = testHook(data);
       if (hooked) return typeof hooked === "string" ? hooked : JSON.stringify(hooked);
     }"""
         if test_hooks
         else ""
     )
+    qp = qpack[len(HEADER):]
     return (
         HEADER
         + val
+        + qp
         + impls
         + (TEST_HOOKS if test_hooks else "")
         + f"""
 var ROUTES = {routes};
 // Dispatch: generated validation -> impl -> generated response validation.
-// Returns a JSON string; {{"error":...}} maps to 400 host-side,
-// {{"fatal":...}} maps to 500.
-function dispatch(route, raw) {{
-  if (!ROUTES[route]) return JSON.stringify({{fatal: "unknown route"}});
+// JSON mode returns a JSON string; {{"error":...}} -> 400, {{"fatal":...}}
+// -> 500 host-side. QPack mode: raw is hex of the wire bytes (host<->JS
+// crossing is string-only; the HTTP wire stays binary) and the return is
+// "QPACK<status>:<hex>" for the host to decode back to bytes.
+function dispatch(route, raw, mode) {{
+  var qpack = mode === "qpack";
+  function fail(status, kind, msg) {{
+    if (qpack) return "QPACK" + status + ":" + qpHexEncode(qpackEncodeError(msg, kind));
+    var o = {{}}; o[kind] = msg; return JSON.stringify(o);
+  }}
+  if (!ROUTES[route]) return fail(500, "fatal", "unknown route");
   var data = {{}};
-  if (validateBody[route]) {{
+  if (qpack) {{
+    var bytes;
+    try {{ bytes = qpHexDecode(raw); }} catch (e) {{
+      return fail(400, "error", "invalid qpack");
+    }}
+    if (validateBody[route]) {{
+      try {{ data = qpackDecodeBody(route, bytes); }} catch (e) {{
+        var m = String(e && e.message || e);
+        if (m.indexOf("validation:") === 0) return fail(400, "error", m.substring(11));
+        return fail(400, "error", "invalid qpack");
+      }}
+    }} else if (bytes.length !== 0) {{
+      return fail(400, "error", "invalid qpack");
+    }}
+  }} else if (validateBody[route]) {{
     try {{ data = JSON.parse(raw); }} catch (e) {{
       return JSON.stringify({{error: "invalid json"}});
     }}
+  }}
+  if (validateBody[route]) {{
     var err = validateBody[route](data);
-    if (err) return JSON.stringify({{error: err}});
+    if (err) return fail(400, "error", err);
   }}{hook_call}
   var out = impls[route](data);
   var rerr = validateResponse[route](out);
-  if (rerr) return JSON.stringify({{fatal: "response: " + rerr}});
+  if (rerr) return fail(500, "fatal", "response: " + rerr);
+  if (qpack) return "QPACK200:" + qpHexEncode(qpackEncodeResponse(route, out));
   return JSON.stringify(out);
 }}
 // Install the persisted entry point. The pristine dispatch lives in this
@@ -244,9 +521,9 @@ function dispatch(route, raw) {{
   // the host prunes them after each request (see prune_globals).
   var core = {{JSON: JSON, Object: Object, Array: Array, String: String,
               Number: Number, isFinite: isFinite}};
-  var self = function(route, body) {{
+  var self = function(route, body, mode) {{
     for (var k in core) globalThis[k] = core[k];
-    try {{ return pristine(route, body); }}
+    try {{ return pristine(route, body, mode); }}
     finally {{ globalThis.__velquCall = self; }}
   }};
   globalThis.__velquCall = self;
@@ -255,20 +532,48 @@ function dispatch(route, raw) {{
     )
 
 
-def inject_handler(handler_js: str) -> None:
+def gen_routing(contract: dict) -> str:
+    lines = [
+        "// Routing table GENERATED from contract.js: method+path -> route",
+        "// name (\"\" = no such route). Edit contract.js, rerun codegen.",
+        "fn route_name(method: str, path: str) -> str {",
+    ]
+    for name, route in contract.items():
+        lines.append(
+            f'    if method == "{route["method"]}" && path == "{route["path"]}"'
+            f' {{ return "{name}" }}'
+        )
+    lines.append('    ""')
+    lines.append("}")
+    lines.append("")
+    lines.append("// True when path exists under any method (405 vs 404).")
+    lines.append("fn known_path(path: str) -> bool {")
+    paths = sorted({r["path"] for r in contract.values()})
+    cond = " || ".join(f'path == "{pth}"' for pth in paths)
+    lines.append(f"    {cond}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def inject_block(begin: str, end: str, block: str) -> None:
     main = ROOT / "main.blood"
     text = main.read_text()
-    begin = "// BEGIN GENERATED HANDLER (tools/codegen.py — do not edit)"
-    end = "// END GENERATED HANDLER"
     if begin not in text or end not in text:
-        sys.exit("main.blood: GENERATED HANDLER markers missing")
-    pattern = re.compile(
-        re.escape(begin) + r".*?" + re.escape(end), re.DOTALL
-    )
-    block = f'{begin}\nconst HANDLER_JS: str = """\n{handler_js}"""\n{end}'
+        sys.exit(f"main.blood: markers missing: {begin}")
+    pattern = re.compile(re.escape(begin) + r".*?" + re.escape(end), re.DOTALL)
     main.write_text(pattern.sub(lambda _: block, text, count=1))
 
 
+def inject_handler(handler_js: str) -> None:
+    begin = "// BEGIN GENERATED HANDLER (tools/codegen.py — do not edit)"
+    end = "// END GENERATED HANDLER"
+    inject_block(begin, end, f'{begin}\nconst HANDLER_JS: str = """\n{handler_js}"""\n{end}')
+
+
+def inject_routing(contract: dict) -> None:
+    begin = "// BEGIN GENERATED ROUTING (tools/codegen.py — do not edit)"
+    end = "// END GENERATED ROUTING"
+    inject_block(begin, end, f"{begin}\n{gen_routing(contract)}{end}")
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--test-hooks", action="store_true",
@@ -278,13 +583,17 @@ def main() -> None:
     validation = gen_validation(contract)
     out = ROOT / "generated"
     out.mkdir(exist_ok=True)
+    qpack = gen_qpack(contract, exported=True)
+    qpack_plain = gen_qpack(contract, exported=False)
     (out / "validation.js").write_text(validation)
-    (out / "treaty.js").write_text(gen_treaty(contract, validation))
+    (out / "qpack.js").write_text(qpack)
+    (out / "treaty.js").write_text(gen_treaty(contract, validation, qpack_plain))
     (out / "openapi.json").write_text(gen_openapi(contract))
-    handler = gen_handler(contract, validation, args.test_hooks)
+    handler = gen_handler(contract, validation, qpack_plain, args.test_hooks)
     (out / "handler.js").write_text(handler)
     inject_handler(handler)
-    print("codegen ok: validation.js treaty.js openapi.json handler.js"
+    inject_routing(contract)
+    print("codegen ok: validation.js qpack.js treaty.js openapi.json handler.js routing"
           + (" (+test-hooks)" if args.test_hooks else ""))
 
 
