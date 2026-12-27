@@ -1,0 +1,79 @@
+name: ci
+
+# Pinned Blood 0.0.24 release tarball (checksummed). CI really compiles
+# and smokes the spike: codegen determinism, blood check, release build,
+# live JSON/QPack/Treaty/OpenAPI parity, test-hooks smoke, hot-reload smoke.
+
+on:
+  push:
+    branches: [main, "feat/**", "ci/**", "bench/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download pinned Blood 0.0.24
+        run: |
+          curl -fsSL -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood && tar xzf blood.tar.gz -C /tmp/blood
+          /tmp/blood/blood --version
+      - name: Codegen determinism (regen == committed, hooks not shipped)
+        run: |
+          python3 tools/codegen.py
+          git diff --exit-code -- generated main.blood
+          if grep -RIn '__leak__\|__spin__\|__throw__' generated main.blood; then
+            echo "test hooks shipped in default handler"; exit 1
+          fi
+          python3 tools/check_parity.py
+      - name: blood check + release build
+        run: |
+          /tmp/blood/blood pkg lock
+          /tmp/blood/blood check
+          /tmp/blood/blood build --release --opt 3 -o velqu
+          ls -l velqu
+      - name: Live parity (Treaty + QPack vs JSON)
+        run: |
+          ./velqu > /tmp/velqu.log 2>&1 &
+          echo $! > /tmp/velqu.pid
+          sleep 1
+          node tools/treaty_smoke.mjs
+          node tools/check_qpack_parity.mjs
+          kill "$(cat /tmp/velqu.pid)"
+      - name: Hot-reload smoke (shards=2)
+        run: bash smoke_reload.sh
+      - name: Test-hooks smoke (leak/throw/spin quarantine)
+        run: |
+          python3 tools/codegen.py --test-hooks
+          /tmp/blood/blood build --release --opt 3 -o velqu
+          bash smoke.sh
+          python3 tools/codegen.py
+          git diff --exit-code -- generated main.blood
+      - name: Required files + pins
+        run: |
+          for f in main.blood package.blood contract.js handlers.js README.md AGENTS.md LICENSE smoke.sh smoke_reload.sh; do
+            test -s "$f" || { echo "missing/empty: $f"; exit 1; }
+          done
+          grep -q "0.0.24" README.md
+          grep -q 'tag: "v0.5.1"' package.blood
+          grep -qi "spike" AGENTS.md
+      - name: Secret scan (no real credentials in repo)
+        run: |
+          if grep -RInE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY)' \
+              --exclude-dir=.git --exclude=blood.tar.gz --exclude=velqu .; then
+            echo "possible secret found"; exit 1
+          fi
+          echo "secret scan clean"
