@@ -1,0 +1,172 @@
+name: ci
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify checkout SHA
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual_sha=$(git rev-parse HEAD)
+          echo "Expected SHA: $EXPECTED_SHA"
+          echo "Checked-out SHA: $actual_sha"
+          if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+            echo 'Checkout SHA mismatch' >&2
+            exit 1
+          fi
+
+      - name: Check required files and pins
+        run: |
+          for file in main.blood package.blood contract.js README.md AGENTS.md LICENSE; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "missing or empty required file: $file" >&2
+              exit 1
+            fi
+          done
+          # main / PR #2 era only: PR #8 changes the BloodJS rev.
+          grep -Eq '(^|[^[:alnum:].])0\.0\.24([^[:alnum:].]|$)' README.md || {
+            echo 'README.md: could not verify the Blood 0.0.24 pin' >&2
+            exit 1
+          }
+          grep -Ev '^[[:space:]]*//' package.blood | tr '\n' ' ' |
+            grep -E '[{,[:space:]]name[[:space:]]*:[[:space:]]*"bloodjs"[^{}]*\.Git[[:space:]]*\{[[:space:]]*([^{}]*,[[:space:]]*)?(tag|rev)[[:space:]]*:[[:space:]]*"v0\.5\.1"[[:space:]]*[,}]' >/dev/null || {
+            echo 'package.blood: could not verify the BloodJS v0.5.1 tag or rev' >&2
+            exit 1
+          }
+
+      - name: Scan tracked source for common secret formats
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+
+          secret = re.compile(
+              rb'gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}'
+              rb'|sk-ant-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}'
+              rb'|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----'
+          )
+
+          def has_secret(path):
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f'cannot scan non-regular path: {str(path)!r}')
+              return secret.search(path.read_bytes()) is not None
+
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+              fixture = Path(tmp) / 'probe.txt'
+              fixture.write_bytes(b'token=' + b'gh' + b'p_' + b'A' * 36 + b'\n')
+              if not has_secret(fixture):
+                  raise SystemExit('secret scan self-test failed')
+
+          tracked = subprocess.run(['git', 'ls-files', '-z', '--cached'],
+                                   check=True, stdout=subprocess.PIPE).stdout
+          found = False
+          scanned = 0
+          for raw in tracked.split(b'\0'):
+              if not raw or raw.startswith(b'.github/') or raw in {
+                  b'velqu', b'blood.tar.gz', b'blood-0.0.24-linux-x86_64.tar.gz',
+              }:
+                  continue
+              path = Path(os.fsdecode(raw))
+              scanned += 1
+              if has_secret(path):
+                  print(f'possible secret in {str(path)!r}', flush=True)
+                  found = True
+          if not scanned:
+              raise SystemExit('secret scan found no files to scan')
+          if found:
+              raise SystemExit('secret scan failed')
+          PY
+
+      - name: Install pinned Blood 0.0.24
+        run: |
+          install_dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
+          curl -fsSL -o "$install_dir/blood.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          (
+            cd "$install_dir"
+            printf '%s  %s\n' e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 blood.tar.gz | sha256sum -c -
+            tar xzf blood.tar.gz
+          )
+          "$install_dir/blood" --version
+          printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Lock, check and build
+        run: |
+          blood pkg lock
+          blood check
+          blood build velqu.main --release --opt 3 -o velqu
+          test -x ./velqu
+
+      - name: Smoke test
+        run: |
+          if [[ -e smoke.sh || -L smoke.sh ]]; then
+            # PR #2 starts and stops its own ./velqu on port 18089.
+            test -f smoke.sh && test -s smoke.sh || exit 1
+            exec bash smoke.sh
+          fi
+
+          tmp=$(mktemp -d "$RUNNER_TEMP/velqu-smoke.XXXXXX")
+          ./velqu > "$tmp/server.log" 2>&1 &
+          pid=$!
+          cleanup() {
+            local rc=$?
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            if (( rc != 0 )); then
+              tail -n 100 "$tmp/server.log" >&2 || true
+            fi
+            rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+
+          base=http://127.0.0.1:18089
+          for attempt in {1..30}; do
+            kill -0 "$pid"
+            if curl --noproxy '*' -fsS --max-time 1 -o /dev/null "$base/health" 2>/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          check_response() {
+            local label=$1 expected_status=$2 expected_body=$3 status
+            shift 3
+            status=$(curl --noproxy '*' -sS --max-time 5 -o "$tmp/body" -w '%{http_code}' "$@")
+            printf '%s' "$expected_body" > "$tmp/expected-body"
+            if [[ "$status" != "$expected_status" ]] || ! cmp -s "$tmp/expected-body" "$tmp/body"; then
+              printf '%s: expected HTTP %s and exact body %s, got HTTP %s with body:\n' "$label" "$expected_status" "$expected_body" "$status" >&2
+              od -An -tx1c "$tmp/body" >&2
+              return 1
+            fi
+            echo "ok $label ($status)"
+          }
+          json='Content-Type: application/json'
+          check_response health 200 '{"status":"ok","service":"velqu-blood"}' "$base/health"
+          check_response echo-valid 200 '{"name":"rizky","count":21,"doubled":42}' \
+            -H "$json" -d '{"name":"rizky","count":21}' "$base/echo"
+          check_response echo-invalid 400 '{"error":"count: required number"}' \
+            -H "$json" -d '{"name":"rizky","count":"x"}' "$base/echo"
+          kill -0 "$pid"
