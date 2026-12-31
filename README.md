@@ -28,11 +28,15 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   sandbox (`{"fatal":...}` → 500 on mismatch).
 - Handler sandboxed on a **pooled** BloodJS `SandboxHost`: handler evaluated
   once, persisted `__velquCall` closure per request, step budget 1,000,000
-  (reset per host-started run) + memory limit 16 MiB per request, no ambient
-  fs/net/process for JS. Added globals are pruned host-side after each
-  request and core builtins restored, so one request cannot pollute the
-  next; handler error / budget exhaustion quarantines (recreates) the host,
-  and the host recycles every 1,000 requests.
+  (reset per host-started run) + a 16 MiB memory limit per host, no ambient
+  fs/net/process for JS. The wrapper restores selected core bindings before
+  each call; the host prunes added globals after completed dispatches.
+  Execution failures (including throw and budget exhaustion) replace the
+  host immediately; otherwise it is replaced before dispatch 1,001.
+  `/health`, `/echo`, and `/sum` count; host-only 404/405 responses do not.
+  This fixed-handler spike does not provide general per-request isolation or
+  memory independence: other existing-global mutations and in-place changes
+  to mutable builtins can persist until recycle.
 - Pool ownership: the host lives in the raw `http.Handler` struct the
   pkg/http reactor drives serially. It cannot live in `http.App` layer
   state — `SandboxHost`/`Vm` is not `Portable`, so no `Mutex`/`Shared`, and
@@ -44,9 +48,23 @@ validation), `tools/codegen.py`, `generated/*` (committed, header-marked),
 `main.blood` (host + generated handler), `smoke.sh`,
 `tools/check_parity.py` (OpenAPI == contract assert),
 `tools/treaty_smoke.mjs` (Treaty vs raw fetch assert).
-Test hooks (`__leak__`/`__check__`/`__spin__`/`__throw__`) are NOT in the
-default generated handler; they exist only in a `--test-hooks` codegen
-build for smoke, then default codegen is restored.
+
+## Running smoke
+
+`bash smoke.sh` starts the default `./velqu` on port 18089 with the test
+flag unset. It checks exact HTTP statuses and response bytes, including
+normal echoes for `__leak__`, `__check__`, `__spin__`, and `__throw__`.
+Default codegen omits these hooks entirely; setting the flag does not add
+hooks to that binary.
+
+For optional leak and quarantine coverage, build a separate executable
+from `python3 tools/codegen.py --test-hooks` output, then restore default
+codegen before committing or building `./velqu`. Run
+`bash smoke.sh --hook-bin ./velqu-hooks` with that separate executable
+(path relative to `smoke.sh`, or absolute). After stopping the default
+server, smoke checks that the hook binary refuses startup without opt-in,
+then starts it with `VELQU_TEST_HOOKS=1` and tests the hooks. The script
+does not regenerate or build either binary.
 
 ## Architecture mapping Velqu Rust → Blood
 
@@ -61,11 +79,12 @@ build for smoke, then default codegen is restored.
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
 | Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
 
-## Smoke evidence (Oracle arm64 container, 2026-12-27)
+## Reported smoke and benchmarks (Oracle arm64 container, 2026-12-27)
 
-`blood check` ok; `blood build velqu.main --release --opt 3` ok,
-binary **3,213,504 bytes** pooled (fresh-sandbox spike was 3,344,576).
-`bash smoke.sh` all ok, including leak/reset and quarantine cases:
+Earlier pooled-spike results, before this merge: `blood check` and
+`blood build velqu.main --release --opt 3` were reported successful, with a
+pooled binary of **3,213,504 bytes** (fresh-sandbox spike: 3,344,576).
+Reported contract and hook smoke results:
 
 ```
 GET  /health                          -> 200 {"status":"ok","service":"velqu-blood"}
@@ -79,7 +98,7 @@ POST /echo {"name":"__throw__",...}    -> 500, next echo 200 (quarantine)
 POST /echo {"name":"__spin__",...}     -> 500 step budget, next echo 200
 ```
 
-Bench (Oracle arm64 container, sequential, shared 2-core box loadavg
+Reported benchmark (Oracle arm64 container, sequential, shared 2-core box loadavg
 ~1.1-2.9, same-box loadgen, errors=0; full receipt in the Velqu Blood
 thread workspace): echo valid c1 p50 pooled **0.21/0.27 ms** vs
 fresh-sandbox 0.38/0.31 ms vs Rust minimal rquickjs pooled fixture
@@ -87,9 +106,11 @@ fresh-sandbox 0.38/0.31 ms vs Rust minimal rquickjs pooled fixture
 not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
 5.8 MB (recycle 1,000) vs fresh 4.5 MB vs Rust fixture 5.7 MB.
 
-## Codegen evidence (Oracle arm64 container velqu-bench, 2026-12-27)
+## Reported PR3 codegen evidence (Oracle arm64 container velqu-bench, 2026-12-27)
 
-- Deterministic: codegen run twice locally and in the container gives
+These results predate the merge; the `main.blood` hash is historical.
+
+- Deterministic: codegen run twice locally and in the container gave
   identical sha256 for `generated/*` + `main.blood` (handler.js
   `e4c30fb8…`, openapi.json `fdb0e70f…`, treaty.js `ed5116c8…`,
   validation.js `c061f530…`, main.blood `5ab6d758…`).
@@ -97,12 +118,12 @@ not beat it; c10/c50 are loadgen/scheduling-bound. RSS after load pooled
   health/echo/sum. `blood check` ok, release build ok, binary 3,213,504 B.
 - Default build live: health/echo/sum 200, sum-missing 400
   `b: required number`, test-hook names inert (normal echo, no `leaked`
-  field; `__leak__` absent from generated handler + main.blood).
+  field; `__leak__` absent from the default generated handler).
 - Treaty (`node tools/treaty_smoke.mjs` from Oracle host against the
   container server): health/echo/sum results identical to raw fetch;
   invalid echo and missing-field sum reject client-side with the contract
   error. Exit 0.
-- `--test-hooks` build: full `smoke.sh` 19/19 ok (contract routes incl.
+- `--test-hooks` build: the earlier smoke script reported 19/19 ok (contract routes incl.
   sum, leak→`leaked:false`, throw/spin quarantine, 404/405 incl. sum and
   POST /health). Default codegen restored and rebuilt after.
 
