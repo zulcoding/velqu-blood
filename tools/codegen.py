@@ -93,20 +93,20 @@ def gen_treaty(contract: dict, validation: str) -> str:
                 f"""    {name}: function (body) {{
       var err = validate_{name}_body(body);
       if (err) return Promise.reject(new Error(err));
-      return call("{route['method']}", "{route['path']}", body);
+      return call("{route['method']}", "{route['path']}", validate_{name}_response, body);
     }}"""
             )
         else:
             methods.append(
-                f'    {name}: function () {{ return call("{route["method"]}", "{route["path"]}"); }}'
+                f'    {name}: function () {{ return call("{route["method"]}", "{route["path"]}", validate_{name}_response); }}'
             )
     return (
         HEADER
-        + "// Treaty client: one typed method per contract route.\n"
+        + "// Treaty fetch client: runtime request and response validation per route.\n"
         + val
         + """export function createClient(baseUrl, fetchImpl) {
   var doFetch = fetchImpl || fetch;
-  function call(method, path, body) {
+  function call(method, path, validateResponseBody, body) {
     var opts = {method: method, headers: {"content-type": "application/json"}};
     if (body !== undefined) opts.body = JSON.stringify(body);
     return doFetch(baseUrl + path, opts).then(function (res) {
@@ -116,6 +116,8 @@ def gen_treaty(contract: dict, validation: str) -> str:
           e.status = res.status;
           throw e;
         }
+        var err = validateResponseBody(data);
+        if (err) throw new Error("response: " + err);
         return data;
       });
     });
@@ -130,7 +132,10 @@ def gen_treaty(contract: dict, validation: str) -> str:
 def schema(fields: dict) -> dict:
     return {
         "type": "object",
-        "properties": {f: {"type": t} for f, t in fields.items()},
+        "properties": {
+            f: {"type": t, "minLength": 1} if t == "string" else {"type": t}
+            for f, t in fields.items()
+        },
         "required": list(fields.keys()),
         "additionalProperties": True,
     }
