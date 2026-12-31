@@ -20,8 +20,9 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
 - **Contract codegen**: `contract.js` is the one source; `tools/codegen.py`
   (Python stdlib, contract is JSON so no JS eval) deterministically
   generates `generated/validation.js` (request+response validators),
-  `generated/treaty.js` (fetch Treaty client, validates client-side),
-  `generated/openapi.json` (OpenAPI 3.1) and `generated/handler.js`
+  `generated/treaty.js` (fetch-based Treaty client, validates requests before
+  fetching and validates successful responses), `generated/openapi.json`
+  (OpenAPI 3.1, including nonempty request/response strings) and `generated/handler.js`
   (validation+dispatch+`handlers.js` impls), injected into `main.blood`
   between GENERATED markers so the binary runs exactly the generated code.
   Response bodies are validated against the contract before leaving the
@@ -46,8 +47,15 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
 Files: `contract.js` (source of truth), `handlers.js` (impls only, no
 validation), `tools/codegen.py`, `generated/*` (committed, header-marked),
 `main.blood` (host + generated handler), `smoke.sh`,
-`tools/check_parity.py` (OpenAPI == contract assert),
-`tools/treaty_smoke.mjs` (Treaty vs raw fetch assert).
+`tools/check_parity.py` (independent OpenAPI schema and Blood host route
+comparison against `contract.js`), `tools/treaty_smoke.mjs` (offline client
+smoke with a fetch spy).
+
+Before the Blood build, CI regenerates twice and requires the checked-in
+artifacts to stay unchanged, checks OpenAPI and host route parity, and runs
+the offline client smoke. That smoke verifies exact validation errors,
+invalid requests never reaching fetch, request wiring, and successful
+response validation. The separate post-build smoke exercises live HTTP.
 
 ## Running smoke
 
@@ -119,8 +127,8 @@ These results predate the merge; the `main.blood` hash is historical.
 - Default build live: health/echo/sum 200, sum-missing 400
   `b: required number`, test-hook names inert (normal echo, no `leaked`
   field; `__leak__` absent from the default generated handler).
-- Treaty (`node tools/treaty_smoke.mjs` from Oracle host against the
-  container server): health/echo/sum results identical to raw fetch;
+- Earlier live Treaty smoke from the Oracle host: health/echo/sum results
+  were reported identical to raw fetch;
   invalid echo and missing-field sum reject client-side with the contract
   error. Exit 0.
 - `--test-hooks` build: the earlier smoke script reported 19/19 ok (contract routes incl.
@@ -137,5 +145,6 @@ These results predate the merge; the `main.blood` hash is historical.
 2. Handler loading from files + hot reload (BloodJS `hot_reload_module`).
 3. Multi-worker pooling (one host per reactor shard) once pkg/http
    sharding is wired; today one host serializes handler execution.
-   Routing table in main.blood is still hand-mirrored from contract.js.
+   Routing table in `main.blood` is still hand-mirrored from `contract.js`;
+   CI checks it for exact method, path, and dispatch parity.
 4. TLS only behind a terminator until Blood TLS is audited.
