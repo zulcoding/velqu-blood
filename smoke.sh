@@ -1,40 +1,108 @@
 #!/bin/bash
 # Smoke for the pooled-sandbox velqu-blood binary (./velqu, port 18089).
-# Covers contract routes plus state-leak reset and quarantine after
-# handler throw / step-budget exhaustion. Exits nonzero on any mismatch.
-set -u
+# Check exact responses in default mode, then exercise opt-in test hooks.
+set -eu
 cd "$(dirname "$0")"
-./velqu > /tmp/velqu-blood-smoke.log 2>&1 &
-PID=$!
-trap 'kill $PID 2>/dev/null' EXIT
-sleep 1
-FAIL=0
-check() { # name expected_status expected_substr curl_args...
-  local name="$1" want_status="$2" want_body="$3"; shift 3
-  local out status
-  out=$(curl -s -w $'\n%{http_code}' "$@")
-  status="${out##*$'\n'}"
-  if [ "$status" = "$want_status" ] && [[ "$out" == *"$want_body"* ]]; then
-    echo "ok   $name -> $status $want_body"
-  else
-    echo "FAIL $name -> $status $out (want $want_status *$want_body*)"
-    FAIL=1
-  fi
-}
+
+tmp=$(mktemp -d)
+pid=
+phase=
 B=http://127.0.0.1:18089
 J='content-type: application/json'
-check health          200 '"status":"ok"'        "$B/health"
-check echo-valid      200 '"doubled":42'         -X POST -H "$J" -d '{"name":"rizky","count":21}' "$B/echo"
-check echo-invalid    400 'count: required'      -X POST -H "$J" -d '{"name":"rizky","count":"x"}' "$B/echo"
-check echo-missing    400 'name: required'       -X POST -H "$J" -d '{}' "$B/echo"
-check echo-bad-json   400 'invalid json'         -X POST -H "$J" -d 'nope' "$B/echo"
-check leak            200 '"doubled":14'         -X POST -H "$J" -d '{"name":"__leak__","count":7}' "$B/echo"
-check check-after-leak 200 '"leaked":false'      -X POST -H "$J" -d '{"name":"__check__","count":1}' "$B/echo"
-check echo-after-leak 200 '"doubled":42'         -X POST -H "$J" -d '{"name":"rizky","count":21}' "$B/echo"
-check throw           500 'handler failed'       -X POST -H "$J" -d '{"name":"__throw__","count":1}' "$B/echo"
-check echo-after-throw 200 '"doubled":42'        -X POST -H "$J" -d '{"name":"rizky","count":21}' "$B/echo"
-check spin-budget     500 'handler failed'       -X POST -H "$J" -d '{"name":"__spin__","count":1}' "$B/echo"
-check echo-after-spin 200 '"doubled":42'         -X POST -H "$J" -d '{"name":"rizky","count":21}' "$B/echo"
-check not-found       404 'not found'            "$B/nope"
-check method-na       405 'method not allowed'   "$B/echo"
-exit $FAIL
+health='{"status":"ok","service":"velqu-blood"}'
+valid='{"name":"rizky","count":21}'
+valid_reply='{"name":"rizky","count":21,"doubled":42}'
+
+stop_server() {
+  local rc=0 wait_status=0
+  if [[ -n "$pid" ]]; then
+    if ! kill "$pid" 2>/dev/null; then
+      printf 'FAIL %s: server died before shutdown\n' "$phase" >&2
+      rc=1
+    fi
+    wait "$pid" 2>/dev/null || wait_status=$?
+    pid=
+    if (( rc == 0 && wait_status != 0 && wait_status != 143 )); then
+      printf 'FAIL %s: server exited with status %s\n' "$phase" "$wait_status" >&2
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+cleanup() {
+  local rc=$?
+  stop_server || rc=1
+  rm -rf -- "$tmp"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+require_server() {
+  if ! kill -0 "$pid" 2>/dev/null; then
+    printf 'FAIL %s: server died\n' "$1" >&2
+    return 1
+  fi
+}
+start_server() {
+  phase=$1
+  shift
+  "$@" > "$tmp/server.log" 2>&1 &
+  pid=$!
+  local attempt
+  for ((attempt=0; attempt<30; attempt++)); do
+    require_server "$phase startup" || return 1
+    if curl --noproxy '*' --max-time 5 -fsS -o /dev/null "$B/health" 2>/dev/null; then
+      require_server "$phase startup"
+      return
+    fi
+    sleep 0.2
+  done
+  printf 'FAIL %s: server did not become ready\n' "$phase" >&2
+  return 1
+}
+check() { # label expected_status expected_body curl_args...
+  local label=$1 want_status=$2 want_body=$3 status
+  shift 3
+  require_server "$label" || return 1
+  printf '%s' "$want_body" > "$tmp/expected"
+  if ! status=$(curl --noproxy '*' --max-time 5 -sS -o "$tmp/body" -w '%{http_code}' "$@" 2>/dev/null); then
+    printf 'FAIL %s: HTTP %s (curl failed)\n' "$label" "${status:-000}" >&2
+    return 1
+  fi
+  require_server "$label" || return 1
+  if [[ "$status" != "$want_status" ]] || ! cmp -s "$tmp/expected" "$tmp/body"; then
+    printf 'FAIL %s: HTTP %s (expected %s with exact body)\n' "$label" "$status" "$want_status" >&2
+    return 1
+  fi
+  printf 'ok   %s -> %s\n' "$label" "$status"
+}
+check_echo() { # label expected_status expected_body request_body
+  check "$1" "$2" "$3" -H "$J" -d "$4" "$B/echo"
+}
+
+start_server default env -u VELQU_TEST_HOOKS ./velqu
+check health           200 "$health" "$B/health"
+check_echo echo-valid   200 "$valid_reply" "$valid"
+check_echo echo-invalid 400 '{"error":"count: required number"}' '{"name":"rizky","count":"x"}'
+check_echo echo-missing 400 '{"error":"name: required string"}' '{}'
+check_echo echo-bad-json 400 '{"error":"invalid json"}' 'nope'
+check_echo default-leak  200 '{"name":"__leak__","count":7,"doubled":14}' '{"name":"__leak__","count":7}'
+check_echo default-check 200 '{"name":"__check__","count":1,"doubled":2}' '{"name":"__check__","count":1}'
+check_echo default-spin  200 '{"name":"__spin__","count":1,"doubled":2}' '{"name":"__spin__","count":1}'
+check_echo default-throw 200 '{"name":"__throw__","count":1,"doubled":2}' '{"name":"__throw__","count":1}'
+check not-found        404 '{"error":"not found"}' "$B/nope"
+check method-na        405 '{"error":"method not allowed"}' "$B/echo"
+stop_server
+
+start_server test-hooks env VELQU_TEST_HOOKS=1 ./velqu
+check health-hooks         200 "$health" "$B/health"
+check_echo leak            200 '{"name":"__leak__","count":7,"doubled":14}' '{"name":"__leak__","count":7}'
+check_echo check-after-leak 200 '{"name":"__check__","count":1,"doubled":2,"leaked":false}' '{"name":"__check__","count":1}'
+check_echo echo-after-leak  200 "$valid_reply" "$valid"
+check_echo throw            500 '{"error":"handler failed"}' '{"name":"__throw__","count":1}'
+check_echo echo-after-throw 200 "$valid_reply" "$valid"
+check_echo spin-budget      500 '{"error":"handler failed"}' '{"name":"__spin__","count":1}'
+check_echo echo-after-spin  200 "$valid_reply" "$valid"
+stop_server
