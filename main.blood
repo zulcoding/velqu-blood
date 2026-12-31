@@ -7,9 +7,13 @@ namespace velqu
 // HANDLER_JS below is the SINGLE source of the handler (the old handler.js
 // copy was removed to kill drift; contract codegen from contract.js is the
 // planned replacement). It is evaluated ONCE per SandboxHost; requests call
-// the persisted __velquCall closure, which resets global state before each
-// call so one request cannot pollute the next (see install wrapper).
+// the persisted __velquCall closure. For this fixed handler, the wrapper
+// restores selected bindings, the host prunes added globals, and errors
+// quarantine the host. Other existing-global mutations and in-place changes
+// to mutable builtins can persist until recycle; this is not general
+// per-request isolation or memory independence.
 const HANDLER_JS: str = """
+var HOOKS_ENABLED = false;
 function handleEcho(raw) {
   let data;
   try { data = JSON.parse(raw); } catch (e) { return JSON.stringify({error: "invalid json"}); }
@@ -19,28 +23,25 @@ function handleEcho(raw) {
   if (typeof data.count !== "number" || !isFinite(data.count)) {
     return JSON.stringify({error: "count: required number"});
   }
-  // Spike test hooks (remove before any GA): prove state-leak reset and
-  // quarantine. __leak__ pollutes globals + poisons JSON, __check__ reports
-  // whether pollution survived, __spin__ burns the step budget, __throw__
-  // raises. Normal contract traffic never uses these names.
-  if (data.name === "__check__") {
+  // Opt-in spike hooks: exercise global pruning, JSON binding restoration,
+  // step budget and error quarantine. Otherwise these names echo normally.
+  if (HOOKS_ENABLED && data.name === "__check__") {
     return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2,
       leaked: typeof globalThis.__leaked !== "undefined"});
   }
-  if (data.name === "__leak__") {
+  if (HOOKS_ENABLED && data.name === "__leak__") {
     var out = JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
     globalThis.__leaked = data.count;
     globalThis.JSON = {parse: function() { throw new Error("poisoned"); }};
     return out;
   }
-  if (data.name === "__spin__") { while (true) {} }
-  if (data.name === "__throw__") { throw new Error("boom"); }
+  if (HOOKS_ENABLED && data.name === "__spin__") { while (true) {} }
+  if (HOOKS_ENABLED && data.name === "__throw__") { throw new Error("boom"); }
   return JSON.stringify({name: data.name, count: data.count, doubled: data.count * 2});
 }
 // Install the persisted entry point. The pristine handler lives in this
-// closure, out of handler reach. Before each call restore core builtins a
-// handler may have overwritten; after each call (even on throw) restore
-// __velquCall itself in case the handler replaced it.
+// closure. Before each call restore selected core bindings (not object
+// contents); after each call (even on throw) restore __velquCall itself.
 (function() {
   var pristine = handleEcho;
   // Writable core builtins only: Math is read-only in BloodJS, so it can
@@ -58,37 +59,43 @@ function handleEcho(raw) {
 })();
 """
 const CALL_JS: str = "__velquCall(globalThis.__body)"
-// Recycle the pooled host after this many requests (heap-growth bound, same
-// idea as Velqu's pooled QuickJS quarantine). Errors recycle immediately.
+// Limit the lifetime of a pooled host to this many echo requests. Errors
+// recycle immediately (same idea as Velqu's pooled QuickJS quarantine).
 const RECYCLE_AFTER: u64 = 1000u64
 
-fn make_host() -> bloodjs.SandboxHost {
+fn make_host(hooks_enabled: bool) -> bloodjs.SandboxHost {
     let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
     opts.step_budget = 1_000_000u64
     opts.memory_limit = 16u64 * 1024u64 * 1024u64
     let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
     // Evaluate the handler once; requests reuse the persisted closure.
     // Init failure leaves a host whose first call fails and is quarantined.
-    let _init = try { host.eval_sync("handler.js", HANDLER_JS)? } catch { _ => 0u64 }
+    let handler_js: str = if hooks_enabled {
+        HANDLER_JS.replace("var HOOKS_ENABLED = false;", "var HOOKS_ENABLED = true;")
+    } else {
+        HANDLER_JS
+    }
+    let _init = try { host.eval_sync("handler.js", handler_js)? } catch { _ => 0u64 }
     host
 }
 
 struct Pool {
     host: bloodjs.SandboxHost
     served: u64
+    hooks_enabled: bool
     // Global name ids present right after handler install; anything added
     // later is pruned after each request.
     baseline: Vec<u32>
 }
 
-fn make_pool() -> Pool {
-    let host: bloodjs.SandboxHost = make_host()
+fn make_pool(hooks_enabled: bool) -> Pool {
+    let host: bloodjs.SandboxHost = make_host(hooks_enabled)
     // __body is set per request; seed it so it is part of the baseline.
     let _seed = try {
         let v: u64 = host.make_str("{}")?
         host.set_global("__body", v)?
     } catch { _ => () }
-    Pool { host, served: 0u64, baseline: host.vm.globals.keys() }
+    Pool { host, served: 0u64, hooks_enabled, baseline: host.vm.globals.keys() }
 }
 
 // Delete globals a request added. BloodJS exposes no JS-side enumeration of
@@ -113,10 +120,13 @@ struct Reply {
 }
 
 fn run_echo(mut p: Pool, body: str) -> Reply {
-    p.served += 1u64
-    if p.served > RECYCLE_AFTER {
-        p = make_pool()
+    let hooks_enabled: bool = p.hooks_enabled
+    // Check before counting: the request that triggers recycle is request
+    // 1 on the new host, so each non-quarantined host serves exactly 1,000.
+    if p.served >= RECYCLE_AFTER {
+        p = make_pool(hooks_enabled)
     }
+    p.served += 1u64
     let out = try {
         let v: u64 = p.host.make_str(body)?
         p.host.set_global("__body", v)?
@@ -125,8 +135,8 @@ fn run_echo(mut p: Pool, body: str) -> Reply {
     } catch {
         _ => {
             // Quarantine: a handler error / step-budget / memory failure
-            // poisons the host; replace it so the next request is clean.
-            p = make_pool()
+            // may leave the host dirty; replace it for the next request.
+            p = make_pool(hooks_enabled)
             return Reply { status: 500u16, body: "{\"error\":\"handler failed\"}" }
         }
     }
@@ -185,12 +195,13 @@ impl http.Handler for VelquHandler {
     }
 }
 
-pub fn main() fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Env } fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hooks_enabled: bool = (std.sys.Env.var("VELQU_TEST_HOOKS") ?? "") == "1"
         std.sys.Stdio.eprintln("velqu-blood on 18089")
         let listener: std.os.Fd = http.listen(18089u16)?
         defer std.sys.Net.close_quiet(move listener)
-        let handler: VelquHandler = VelquHandler { pool: make_pool() }
+        let handler: VelquHandler = VelquHandler { pool: make_pool(hooks_enabled) }
         http.serve_handler(listener, mut handler, http.Config {}, 10000u64)?
     }
 }
