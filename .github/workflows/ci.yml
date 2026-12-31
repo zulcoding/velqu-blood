@@ -101,6 +101,27 @@ jobs:
               raise SystemExit('secret scan failed')
           PY
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Verify generated artifacts and contract parity
+        run: |
+          artifacts=(generated/handler.js generated/openapi.json generated/treaty.js generated/validation.js)
+          git ls-files --error-unmatch -- main.blood "${artifacts[@]}" >/dev/null
+          for pass in 1 2; do
+            echo "Codegen pass $pass"
+            python3 tools/codegen.py
+            git diff --exit-code HEAD -- generated main.blood
+            untracked=$(git ls-files --others -- generated)
+            if [[ -n "$untracked" ]]; then
+              printf 'Untracked generated files:\n%s\n' "$untracked" >&2
+              exit 1
+            fi
+          done
+          python3 -O tools/check_parity.py
+          node tools/treaty_smoke.mjs
+
       - name: Install pinned Blood 0.0.24
         run: |
           install_dir=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
