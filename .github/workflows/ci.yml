@@ -21,7 +21,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - name: Verify checkout SHA
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual_sha=$(git rev-parse HEAD)
+          echo "Expected SHA: $EXPECTED_SHA"
+          echo "Checked-out SHA: $actual_sha"
+          if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+            echo 'Checkout SHA mismatch' >&2
+            exit 1
+          fi
 
       - name: Check required files and pins
         run: |
@@ -139,12 +152,13 @@ jobs:
           done
 
           check_response() {
-            local label=$1 expected_status=$2 expected_body=$3 status body
+            local label=$1 expected_status=$2 expected_body=$3 status
             shift 3
             status=$(curl --noproxy '*' -sS --max-time 5 -o "$tmp/body" -w '%{http_code}' "$@")
-            body=$(< "$tmp/body")
-            if [[ "$status" != "$expected_status" || "$body" != "$expected_body" ]]; then
-              printf '%s: expected %s %s, got %s %s\n' "$label" "$expected_status" "$expected_body" "$status" "$body" >&2
+            printf '%s' "$expected_body" > "$tmp/expected-body"
+            if [[ "$status" != "$expected_status" ]] || ! cmp -s "$tmp/expected-body" "$tmp/body"; then
+              printf '%s: expected HTTP %s and exact body %s, got HTTP %s with body:\n' "$label" "$expected_status" "$expected_body" "$status" >&2
+              od -An -tx1c "$tmp/body" >&2
               return 1
             fi
             echo "ok $label ($status)"
