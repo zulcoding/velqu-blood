@@ -16,11 +16,14 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
   both required), returns `{name, count, doubled}`; invalid → `400 {"error":...}`
 - Handler sandboxed on a **pooled** BloodJS `SandboxHost`: handler evaluated
   once, persisted `__velquCall` closure per request, step budget 1,000,000
-  (reset per host-started run) + memory limit 16 MiB per request, no ambient
-  fs/net/process for JS. Added globals are pruned host-side after each
-  request and core builtins restored, so one request cannot pollute the
-  next; handler error / budget exhaustion quarantines (recreates) the host,
-  and the host recycles every 1,000 requests.
+  (reset per host-started run) + a 16 MiB memory limit per host, no ambient
+  fs/net/process for JS. The wrapper restores selected core bindings before
+  each call, and the host prunes added globals after successful calls. Handler
+  errors and budget exhaustion quarantine (replace) the host immediately;
+  otherwise it is replaced before serving its 1,001st echo request. This is
+  a fixed-handler spike, not general per-request isolation or memory
+  independence: other existing-global mutations and in-place changes to
+  mutable builtins can persist until the host is replaced.
 - Pool ownership: the host lives in the raw `http.Handler` struct the
   pkg/http reactor drives serially. It cannot live in `http.App` layer
   state — `SandboxHost`/`Vm` is not `Portable`, so no `Mutex`/`Shared`, and
@@ -30,6 +33,12 @@ Toolchain pinned: Blood **0.0.24** (`#65b46083`), BloodJS **v0.5.1**
 Files: `main.blood` (host + handler, single source — the old `handler.js`
 copy was removed to kill drift), `contract.js` (contract source of truth,
 spike form), `smoke.sh` (contract + leak/quarantine smoke).
+
+The `__leak__`, `__check__`, `__spin__`, and `__throw__` names echo normally
+by default. Only `VELQU_TEST_HOOKS=1` at server startup enables their test
+behavior. `bash smoke.sh` starts `./velqu` on port 18089 without the flag,
+checks exact statuses and response bytes, then stops it and restarts it in
+hook mode to exercise pruning, binding restoration, and quarantine.
 
 ## Architecture mapping Velqu Rust → Blood
 
@@ -44,11 +53,12 @@ spike form), `smoke.sh` (contract + leak/quarantine smoke).
 | TLS | Blood `pkg/tls` | unaudited pre-alpha, do not use in prod |
 | Single binary | Blood native binary | yes, 3.21 MB arm64 pooled (host+JS engine) |
 
-## Smoke evidence (Oracle arm64 container, 2026-12-27)
+## Reported smoke and benchmarks (Oracle arm64 container, 2026-12-27)
 
-`blood check` ok; `blood build velqu.main --release --opt 3` ok,
-binary **3,213,504 bytes** pooled (fresh-sandbox spike was 3,344,576).
-`bash smoke.sh` all ok, including leak/reset and quarantine cases:
+Before the test-hook gate and two-phase smoke changes, `blood check` and
+`blood build velqu.main --release --opt 3` were reported OK, with a pooled
+binary of **3,213,504 bytes** (fresh-sandbox spike: 3,344,576). The earlier
+smoke run reported these contract and hook results:
 
 ```
 GET  /health                          -> 200 {"status":"ok","service":"velqu-blood"}
@@ -62,7 +72,7 @@ POST /echo {"name":"__throw__",...}    -> 500, next echo 200 (quarantine)
 POST /echo {"name":"__spin__",...}     -> 500 step budget, next echo 200
 ```
 
-Bench (Oracle arm64 container, sequential, shared 2-core box loadavg
+Reported benchmark (Oracle arm64 container, sequential, shared 2-core box loadavg
 ~1.1-2.9, same-box loadgen, errors=0; full receipt in the Velqu Blood
 thread workspace): echo valid c1 p50 pooled **0.21/0.27 ms** vs
 fresh-sandbox 0.38/0.31 ms vs Rust minimal rquickjs pooled fixture
